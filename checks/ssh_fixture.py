@@ -72,6 +72,9 @@ class BashFixture:
 
         proc = None
         try:
+            if getattr(self,"sftp_root",None):
+                from sftp_fixture import TestSftp
+                transport.set_subsystem_handler("sftp", paramiko.SFTPServer, TestSftp, self.sftp_root)
             transport.add_server_key(self.key)
             transport.start_server(server=Server())
             channel = transport.accept(8)

@@ -114,6 +114,7 @@ impl Service {
         let dir = &self.hub.dir;
         let id = a["session_id"].as_str().unwrap_or("");
         match name {
+            op @ ("file-list" | "file-upload" | "file-download" | "file-read" | "file-write" | "file-finish" | "file-abort") => self.hub.file_action(id, op, a),
             "desktop-info" => {
                 let exe = std::env::current_exe()?;
                 Ok(

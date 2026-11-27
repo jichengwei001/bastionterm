@@ -20,6 +20,7 @@ BastionTerm gives your agent and your terminal the same SSH shell. It works with
 
 ## 使用桌面终端
 
+- **传文件**　展开左侧文件栏，点目录浏览、点文件下载，或点「上传」选择本地文件。主机需开放 SFTP。
 - **切换主机**　每个标签对应一条独立的 SSH 会话。点右侧小三角可查看当前主机的 Agent 执行记录。
 - **接管与交还**　点「接管终端」会中断当前前台命令，随后由你输入。处理完、退出交互程序后，点「交还 Agent」即可继续使用同一个 shell。
 - **重连与退出**　标签上的 ↻ 重新登录并打开新 shell。关闭桌面窗口会最小化。要断开所有 SSH，请在 Windows 点右侧「退出」，在 Mac 按 ⌘Q。

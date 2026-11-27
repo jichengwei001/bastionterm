@@ -23,6 +23,13 @@
     </div>
   </header>
   <main>
+    <section id="files-sidebar" aria-label="远端文件">
+      <button id="files-toggle" aria-controls="files-panel" aria-expanded="false" title="展开文件">▸</button>
+      <div id="files-panel" hidden>
+        <h2>远端文件</h2><div id="files-path">SFTP</div>
+        <div class="files-tools"><button id="files-up">上一级</button><button id="files-refresh">刷新</button><button id="files-upload">上传</button></div>
+        <input type="file" id="files-input" hidden><div id="files-list"></div><div id="files-status" role="status"></div>
+      </div></section>
     <section class="workspace">
       <nav class="session-strip" aria-label="主机会话"><div id="session-tabs" role="tablist" aria-label="已连接的主机"></div><button id="add-session" title="连接另一台主机" aria-label="连接另一台主机">＋</button></nav>
       <div class="terminal-shell" role="tabpanel" id="session-terminal">

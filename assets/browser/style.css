@@ -18,8 +18,8 @@ header{height:var(--header-height);padding:0 12px;border-bottom:1px solid var(--
 .live{font-size:11px;display:flex;align-items:center;gap:7px;color:var(--secondary);white-space:nowrap}.live i,.terminal-footer i{width:5px;height:5px;display:inline-block;flex:none;border-radius:50%;background:var(--muted)}.live i.online{background:var(--green)}
 .owner{color:var(--muted);font-size:11px;white-space:nowrap}.owner.manual{color:var(--amber)}
 .primary{background:var(--green);color:var(--on-accent);border-color:var(--green);font-weight:600;white-space:nowrap}.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}#release{background:var(--amber);border-color:var(--amber)}
-main{display:grid;grid-template-columns:minmax(0,1fr) 24px;min-width:0;min-height:0;overflow:hidden}
-main.history-open{grid-template-columns:minmax(0,1fr) calc(24px + var(--history-width))}
+main{display:grid;grid-template-columns:var(--files-width,24px) minmax(0,1fr) 24px;min-width:0;min-height:0;overflow:hidden}
+main.history-open{grid-template-columns:var(--files-width,24px) minmax(0,1fr) calc(24px + var(--history-width))}
 .workspace{display:flex;flex-direction:column;min-width:0;min-height:0;position:relative}
 .terminal-shell{display:flex;flex-direction:column;flex:1;min-height:0;min-width:0;overflow:hidden;background:var(--terminal-bg)}
 .terminal-bar{height:32px;flex:none;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 12px;background:var(--panel)}
@@ -72,3 +72,17 @@ html[data-platform="windows"] :is(.terminal-title,.footer-actions button,#geomet
 #confirm-dialog{width:420px}#confirm-dialog h2{font-size:19px;overflow-wrap:anywhere}
 .confirm-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:22px}.confirm-actions button{width:auto;margin:0;min-width:76px;padding:8px 14px}
 .confirm-actions .danger{color:var(--danger);border-color:var(--danger)}
+
+main.files-open{--files-width:clamp(152px,23vw,244px)}
+#files-sidebar{position:relative;min-width:0;overflow:hidden;background:var(--panel);border-right:1px solid var(--border)}
+#files-toggle{position:absolute;right:0;top:0;width:23px;height:32px;padding:0;border:0;color:var(--secondary)}
+#files-toggle[aria-expanded="false"]::after{content:"文件";display:block;font-size:11px;line-height:1.3}
+#files-panel{height:100%;display:flex;flex-direction:column;padding:0 9px}
+#files-panel h2{padding:9px 20px 8px 0}
+#files-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--secondary);font:11px monospace}
+.files-tools{display:flex;gap:4px;padding:8px 0;border-bottom:1px solid var(--border)}
+.files-tools button{font-size:11px;padding:3px 6px}
+#files-list{overflow:auto;flex:1}
+#files-list button{display:block;text-align:left;width:100%;padding:6px 2px;border:0;font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#files-status{overflow-wrap:anywhere;font-size:11px;color:var(--secondary)}
+@media(max-width:700px){main.files-open.history-open{--history-width:25vw;--files-width:32vw}}

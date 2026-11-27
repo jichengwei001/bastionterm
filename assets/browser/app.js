@@ -131,8 +131,118 @@ async function reconnectSession(session){
   }catch(error){message(`“${session.name}”重连失败：${error.message}`);}
   finally{reconnecting.delete(id);drawTabs(sessions);setControls();}
 }
+let filePanel = {};
+function resetFilePanel(){
+  filePanel={}; $('files-list').replaceChildren(); $('files-path').textContent='SFTP';
+  $('files-status').textContent=''; fileControls();
+}
+function fileControls(){
+  const ready=filePanel.connection && !filePanel.busy;
+  $('files-up').disabled=!ready || !filePanel.path || filePanel.path==='/';
+  $('files-upload').disabled=!ready || !filePanel.path;
+  $('files-refresh').disabled=!ready;
+  for(const button of $('files-list').children) button.disabled=!ready || button.dataset.special==='true';
+}
+function syncFileTarget(){
+  const connection=state.state==='disconnected' ? null : state.connection_id;
+  if(connection===filePanel.connection)return;
+  resetFilePanel();
+  filePanel.connection=connection;
+  filePanel.session=activeSessionId;
+  fileControls();
+  if(connection && !$('files-panel').hidden) fileList('.');
+}
+function fileApi(panel,op,args){
+  return api('file-'+op,{...args,session_id:panel.session,connection_id:panel.connection});
+}
+function remoteChild(path,name){return path.replace(/\/$/,'')+'/'+name;}
+async function fileList(path){
+  const panel=filePanel;
+  if(!panel.connection || panel.busy)return;
+  panel.busy=true;fileControls();$('files-status').textContent='正在读取目录…';
+  try{
+    const result=await fileApi(panel,'list',{path});
+    if(panel!==filePanel)return;
+    panel.path=result.path;
+    $('files-path').textContent=result.path;$('files-path').title=result.path;
+    $('files-list').replaceChildren(...result.entries.map(entry=>{
+      const b=document.createElement('button');
+      b.textContent=(entry.directory?'▸  ':'↓  ')+entry.name+(entry.directory?'/':'');
+      b.title=(entry.directory?'打开 ':'下载 ')+entry.name;
+      b.dataset.special=String(!entry.directory && !entry.file);
+      const path=remoteChild(result.path,entry.name);
+      b.onclick=()=>entry.directory?fileList(path):fileTransfer(path,null,entry.name);
+      return b;
+    }));
+    $('files-status').textContent=result.entries.length?'':'空目录';
+  }catch(e){if(panel===filePanel)$('files-status').textContent=e.message;}
+  finally{panel.busy=false;if(panel===filePanel)fileControls();}
+}
+async function fileTransfer(path,file,name){
+  const panel=filePanel;
+  if(panel.busy || !panel.connection)return;
+  panel.busy=true;fileControls();
+  let id,writer,done=false,total=0;
+  const status=text=>{if(panel===filePanel)$('files-status').textContent=text;};
+  try{
+    if(!file && window.showSaveFilePicker){
+      writer=await (await window.showSaveFilePicker({suggestedName:name})).createWritable();
+    }
+    if(panel!==filePanel)throw new Error('主机已切换，请重新选择文件');
+    const start=await fileApi(panel,file?'upload':'download',{path});
+    id=start.id;const chunks=[];
+    while(true){
+      if(file){
+        if(total>=file.size)break;
+        const bytes=new Uint8Array(await file.slice(total,total+start.chunk_size).arrayBuffer());
+        let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));
+        await fileApi(panel,'write',{id,data:btoa(raw)});total+=bytes.length;
+      }else{
+        const block=await fileApi(panel,'read',{id});if(block.eof)break;
+        const bytes=Uint8Array.from(atob(block.data),c=>c.charCodeAt(0));
+        if(writer)await writer.write(bytes);else chunks.push(bytes);
+        total+=bytes.length;
+      }
+      status((file?'上传 ':'下载 ')+Math.ceil(total/1024)+' KiB');
+    }
+    if(file)await fileApi(panel,'finish',{id});
+    else if(writer)await writer.close();
+    else{
+      const href=URL.createObjectURL(new Blob(chunks));
+      const link=document.createElement('a');link.href=href;link.download=name;link.click();
+      setTimeout(()=>URL.revokeObjectURL(href),30000);
+    }
+    done=true;status(file?'上传完成':'下载完成');
+  }catch(e){
+    if(id)await fileApi(panel,'abort',{id}).catch(()=>{});
+    if(writer)await writer.abort().catch(()=>{});
+    status(e.name==='AbortError'?'':e.message);
+  }finally{
+    panel.busy=false;
+    if(panel===filePanel){fileControls();if(done && file)fileList(panel.path);}
+  }
+}
+$('files-toggle').onclick=()=>{
+  const open=$('files-panel').hidden;
+  $('files-panel').hidden=!open;
+  $('files-toggle').setAttribute('aria-expanded',String(open));
+  $('files-toggle').title=open?'收起文件':'展开文件';$('files-toggle').textContent=open?'◂':'▸';
+  document.querySelector('main').classList.toggle('files-open',open);
+  if(open && !filePanel.path)fileList('.');
+};
+$('files-refresh').onclick=()=>fileList(filePanel.path||'.');
+$('files-up').onclick=()=>fileList(remoteChild(filePanel.path,'..'));
+$('files-upload').onclick=()=>{
+  const panel=filePanel;
+  $('files-input').onchange=()=>{
+    const f=$('files-input').files[0];
+    if(f && panel===filePanel)fileTransfer(remoteChild(panel.path,f.name),f,f.name);
+    $('files-input').value='';
+  };
+  $('files-input').click();
+};
 function selectSession(id){
-  eventSource?.close();activeSessionId=id;state=sessions.find(s=>s.session_id===id)||{};
+  resetFilePanel();eventSource?.close();activeSessionId=id;state=sessions.find(s=>s.session_id===id)||{};
   historySignature='';drawJobs([]);message();createTerminal();setControls();drawTabs(sessions);
   const url=new URL(location.href);if(id)url.searchParams.set('session_id',id);else url.searchParams.delete('session_id');history.replaceState(null,'',url);
   connectEvents();resize();
@@ -148,7 +258,7 @@ function connectEvents(){
     if(selected && !sessions.some(s=>s.session_id===selected)){selectSession(sessions[0]?.session_id||'');return;}
     if(next.error){state=next;setControls();message('会话服务暂不可用：'+next.error);return;}
     if(next.data)screen.write(next.data);
-    state=next;setControls();drawJobs(next.jobs);
+    state=next;setControls();drawJobs(next.jobs);syncFileTarget();
   };
   source.onerror=()=>{
     if(source!==eventSource)return;

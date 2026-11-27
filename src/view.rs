@@ -1,3 +1,4 @@
+mod files;
 use crate::{
     display,
     field::TextInput,
@@ -292,6 +293,7 @@ pub struct View {
     confirm_origin: Option<FocusHandle>,
     theme: Theme,
     history: bool,
+    files: files::Panel,
     history_hovered: bool,
     fullscreen: TerminalFullscreen,
     consumed_escape: bool,
@@ -511,6 +513,7 @@ impl View {
             confirm_origin: None,
             theme,
             history: false,
+            files: Default::default(),
             history_hovered: false,
             fullscreen: TerminalFullscreen::Off,
             consumed_escape: false,
@@ -600,6 +603,7 @@ impl View {
     }
 
     fn select(&mut self, id: &str) {
+        self.files_reset();
         self.last_fit = None;
         self.reported_focus = None;
         self.mouse_buttons = 0;
@@ -686,7 +690,11 @@ impl View {
         if self.connection != v["connection_id"] && self.dialog == Dialog::None {
             self.clipboard_popup = None;
         }
-        self.connection = v["connection_id"].clone();
+        if self.connection != v["connection_id"] {
+            self.connection = v["connection_id"].clone();
+            self.files_reset();
+            if self.files.open {self.file_list(".".into(),cx);}
+        }
         for k in ["sessions", "jobs", "offset", "truncated", "data"] {
             v.as_object_mut().unwrap().remove(k);
         }
@@ -1403,6 +1411,8 @@ impl View {
             }
         }
         match id {
+            "files"|"refresh-dir"|"up-dir"|"upload-file"=>self.file_click(id,cx),
+            n if n.starts_with("entry-")=>self.file_click(n,cx),
             #[cfg(windows)]
             "quit" => cx.quit(),
             "profiles" | "add" => self.open_profiles(cx),
@@ -3894,12 +3904,13 @@ impl Render for View {
         }
         let sidebar = if width <= 760. { 230. } else { 280. };
         // 12px left padding, 8px right padding and xterm's 14px scrollbar.
+        let file_width = if self.files.open { (width * 0.23).clamp(155., 238.) } else {24.};
         let avail_width = width
             - 34.
             - if self.fullscreen.active() {
                 0.
             } else {
-                24. + if self.history { sidebar } else { 0. }
+                file_width + 24. + if self.history { sidebar } else { 0. }
             };
         let avail_height =
             height - 32. - 28. - 12. - if self.fullscreen.active() { 0. } else { 78. };
@@ -4062,7 +4073,9 @@ impl Render for View {
                     .px(px(12.)),
             );
         }
-        let mut panes = div().flex().min_h_0().flex_1().child(workspace);
+        let mut panes = div().flex().min_h_0().flex_1();
+        if !self.fullscreen.active() {panes=panes.child(self.files_pane(file_width,cx));}
+        panes=panes.child(workspace);
         if !self.fullscreen.active() {
             panes = panes.child(self.sidebar(sidebar, w, cx));
         }

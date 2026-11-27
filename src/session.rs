@@ -99,6 +99,8 @@ pub struct Session {
     pub phase: String,
     pub manual: bool,
     pub revision: u64,
+    file_transport: Option<Arc<client::Handle<HostKey>>>,
+    files: Arc<tokio::sync::OnceCell<crate::files::Files>>,
     geometry: (u16, u16),
     terminal: Transcript,
     screen: Option<vt100::Parser>,
@@ -147,6 +149,8 @@ impl Session {
             phase: "disconnected".into(),
             manual: false,
             revision: 0,
+            file_transport: None,
+            files: Default::default(),
             geometry: (160, 40),
             terminal: Transcript::default(),
             screen: None,
@@ -402,6 +406,8 @@ impl Session {
         self.append(b"\r\n\x1b[36m--- Agent control ---\x1b[0m\r\n");
     }
     fn offline(&mut self) {
+        self.file_transport = None;
+        self.files = Default::default();
         if self.active().is_some() {
             let j = Arc::make_mut(self.jobs.back_mut().unwrap());
             j.output.append(&[], true);
@@ -674,6 +680,33 @@ impl Hub {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+    pub fn file_action(&self, id: &str, op: &str, args: &Value) -> Result<Value> {
+        let s = self.get(id)?;
+        let (transport, cell) = {
+            let g = s.lock().unwrap();
+            ensure!(g.connection_id.as_deref().is_some() && g.connection_id.as_deref() == args["connection_id"].as_str(), "连接已改变，请刷新文件列表");
+            (g.file_transport.clone().context("SSH 已断开")?, g.files.clone())
+        };
+        self.rt.block_on(async {
+            let files = cell.get_or_try_init(|| async {
+                let open = async {
+                    let mut ch = transport.channel_open_session().await?;
+                    ch.request_subsystem(true,"sftp").await?;
+                    loop {
+                        match ch.wait().await {
+                            Some(ChannelMsg::Success) => break,
+                            Some(ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof) | None => bail!("服务器未开放 SFTP 文件通道"),
+                            _ => {}
+                        }
+                    }
+                    let client = russh_sftp::client::SftpSession::new(ch.into_stream()).await?;
+                    Ok(crate::files::Files::new(client))
+                };
+                tokio::time::timeout(Duration::from_secs(12),open).await.context("SFTP 连接超时")?
+            }).await.map_err(|e:anyhow::Error| anyhow!("无法打开 SFTP：{e}"))?;
+            files.action(op,args).await
+        })
+    }
     pub fn close(&self, id: &str) -> Result<()> {
         let mut map = self.sessions.lock().unwrap();
         let s = map.shift_remove(id).context("未知会话")?;
@@ -775,11 +808,12 @@ async fn run(
         }
         anyhow::Ok((handle, ch, initial))
     };
-    let (_handle, mut ch, initial) = tokio::select! {r=tokio::time::timeout(Duration::from_secs(25),setup)=>r??,_=rx.recv()=>return Ok(())};
+    let (handle, mut ch, initial) = tokio::select! {r=tokio::time::timeout(Duration::from_secs(25),setup)=>r??,_=rx.recv()=>return Ok(())};
     drop(p);
     {
         let mut g = s.lock().unwrap();
         ensure!(g.phase == "connecting", "连接已关闭");
+        g.file_transport = Some(Arc::new(handle));
         g.connection_id = Some(Uuid::new_v4().simple().to_string());
         g.append(b"\r\n\x1b[36m--- SSH connected ---\x1b[0m\r\n");
         g.append(&initial);

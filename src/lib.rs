@@ -1,3 +1,4 @@
+mod files;
 mod background;
 pub mod http;
 pub mod mcp;

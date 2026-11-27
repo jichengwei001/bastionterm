@@ -67,6 +67,47 @@ class NativeParity(unittest.TestCase):
         return self.action("profile-save", name=name, host="127.0.0.1", port=self.servers[i].port,
                            user="fixture", password="fixture-secret", remember_password=True)
 
+    def test_file_panel_transfers(self):
+        import base64
+        remote = self.dir / "sftp-root"
+        remote.mkdir()
+        (remote / "子目录").mkdir()
+        self.servers[0].sftp_root = remote
+        def connect(index):
+            status = self.tool("ssh_connect", profile_id=self.profile(index)["id"])
+            return {k:status[k] for k in ("session_id","connection_id")}
+        target = connect(0)
+        def action(op, **args):
+            return self.action("file-"+op, **target, **args)
+        listing = action("list", path=".")
+        self.assertTrue(listing["entries"][0]["directory"])
+        contents = os.urandom(310491)
+        path = "/子目录/binary data.bin"
+        upload = action("upload", path=path)
+        step = upload["chunk_size"]
+        for i in range(0,len(contents),step):
+            action("write", id=upload["id"], data=base64.b64encode(contents[i:i+step]).decode())
+        action("finish", id=upload["id"])
+        self.assertEqual((remote/path[1:]).read_bytes(),contents)
+        with self.assertRaises(HTTPError):
+            action("upload", path=path)
+        transfer = action("download",path=path)
+        output = bytearray()
+        while True:
+            block = action("read",id=transfer["id"])
+            if block["eof"]: break
+            output.extend(base64.b64decode(block["data"]))
+        self.assertEqual(output,contents)
+        unfinished = action("upload",path="/cancelled")
+        action("abort",id=unfinished["id"])
+        self.assertEqual(list(remote.iterdir()),[remote/"子目录"])
+        other = connect(1)
+        with self.assertRaises(HTTPError):
+            self.action("file-list",**other)
+        with self.assertRaises(HTTPError):
+            self.action("file-list",session_id=target["session_id"],connection_id="stale")
+        self.assertEqual(self.tool("ssh_execute",session_id=other["session_id"],command="echo ok")["exit_code"],0)
+
     def test_routing_control_history_and_recovery(self):
         defs=self.rpc("tools/list", {})["tools"]
         self.assertEqual(len(defs), 9)
