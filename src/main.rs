@@ -38,7 +38,6 @@ fn show(cx: &mut App) {
 fn main() -> Result<()> {
     let dir = store::directory()?;
     match std::env::args().nth(1).as_deref() {
-        Some("--mcp") => return mcp::stdio(&dir),
         Some("--serve") => {
             if let Err(error) = http::serve(&dir) {
                 use std::io::Write;
@@ -105,7 +104,11 @@ fn main() -> Result<()> {
             ],
         }]);
         cx.on_action(|_: &ShowTerminal, cx| show(cx));
-        cx.on_action(|_: &QuitBridge, cx| cx.quit());
+        cx.on_action(|_: &QuitBridge, cx| {
+            if let Some(window)=cx.windows().into_iter().find_map(|w|w.downcast::<view::View>()){
+                let _=window.update(cx,|v,w,cx|v.request_quit(w,cx));
+            }else{cx.quit();}
+        });
         cx.bind_keys([KeyBinding::new(
             if cfg!(windows) {
                 "ctrl-shift-q"

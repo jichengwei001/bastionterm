@@ -16,14 +16,16 @@ import paramiko
 
 
 class BashFixture:
-    def __init__(self):
-        self.listener = socket.socket()
-        self.listener.bind(("127.0.0.1", 0))
+    def __init__(self, ipv6=False):
+        self.listener = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET)
+        self.listener.bind(("::1" if ipv6 else "127.0.0.1", 0))
         self.listener.listen()
         self.port = self.listener.getsockname()[1]
         self.key = paramiko.RSAKey.generate(2048)
         self.transports = []
         self.interactive = False
+        self.authorized_key = None
+        self.password_attempts = 0
         self.password = "fixture-secret"
         threading.Thread(target=self.accept, daemon=True).start()
 
@@ -43,11 +45,20 @@ class BashFixture:
 
         interactive=self.interactive
         expected_password=self.password
+        server = self
         class Server(paramiko.ServerInterface):
+            def check_auth_publickey(self, username, key):
+                return paramiko.AUTH_SUCCESSFUL if key == server.authorized_key else paramiko.AUTH_FAILED
+
             def check_auth_password(self, username, password):
+                server.password_attempts += 1
+                if server.authorized_key is not None:
+                    return paramiko.AUTH_FAILED
                 return paramiko.AUTH_SUCCESSFUL if not interactive and password == expected_password else paramiko.AUTH_FAILED
 
             def get_allowed_auths(self, username):
+                if server.authorized_key is not None:
+                    return "publickey"
                 return "keyboard-interactive" if interactive else "password"
 
             def check_auth_interactive(self, username, submethods):
@@ -83,7 +94,7 @@ class BashFixture:
             child = "import fcntl,termios,os; fcntl.ioctl(0,termios.TIOCSCTTY,0); os.execv('/bin/bash',['bash','--noprofile','--norc','-i'])"
             proc = subprocess.Popen([sys.executable, "-c", child], stdin=slave, stdout=slave, stderr=slave,
                                     cwd="/tmp", start_new_session=True,
-                                    env=dict(os.environ, PS1="fixture$ ", BASH_SILENCE_DEPRECATION_WARNING="1",
+                                    env=dict(os.environ, PATH=getattr(self, "shell_path", os.environ["PATH"]), PS1="fixture$ ", BASH_SILENCE_DEPRECATION_WARNING="1",
                                              TERM="xterm-256color", HISTFILE="/dev/null"))
             while not channel.closed and proc.poll() is None:
                 readable, _, _ = select.select([master, channel], [], [], .1)

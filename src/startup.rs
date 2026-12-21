@@ -1,6 +1,7 @@
 use crate::{mcp::Endpoint, open_terminal};
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use gpui::{prelude::*, *};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -17,12 +18,78 @@ pub struct Launch {
     quitting: AtomicBool,
 }
 
+#[derive(Clone)]
+struct Incompatible {
+    endpoint: Endpoint,
+    version: String,
+    sessions: Vec<(String, String)>,
+}
+enum Connection {
+    Ready(Endpoint),
+    Upgrade(Incompatible),
+}
+impl Incompatible {
+    fn message(&self) -> String {
+        let names: Vec<_> = self
+            .sessions
+            .iter()
+            .map(|(_, name)| name.as_str())
+            .collect();
+        let affected = if names.is_empty() {
+            "当前没有活动 SSH".to_string()
+        } else {
+            format!("重启会断开：{}", names.join("、"))
+        };
+        format!(
+            "窗口 {} 与后台 {} 的接口不兼容。请重启后台以使用新版功能。{affected}。",
+            env!("CARGO_PKG_VERSION"),
+            self.version
+        )
+    }
+}
+fn active_sessions(endpoint: &Endpoint) -> Result<Vec<(String, String)>> {
+    let response = endpoint.action(
+        "mcp-call",
+        &json!({"name":"ssh_list_sessions","arguments":{}}),
+    )?;
+    let entries = response["sessions"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("无法确认活动 SSH"))?;
+    let mut sessions: Vec<_> = entries
+        .iter()
+        .filter(|s| s["state"] != "disconnected")
+        .map(|s| {
+            (
+                format!("{}:{}", s["session_id"], s["connection_id"]),
+                s["name"].as_str().unwrap_or("SSH").to_string(),
+            )
+        })
+        .collect();
+    sessions.sort();
+    Ok(sessions)
+}
 impl Launch {
-    fn connect(&self, dir: &Path) -> Result<Endpoint> {
+    fn connect(&self, dir: &Path, restart: Option<Incompatible>) -> Result<Connection> {
         let mut attached = self.attached.lock().unwrap();
+        if let Some(previous) = restart {
+            if Endpoint::find(dir).as_ref() == Some(&previous.endpoint)
+                && active_sessions(&previous.endpoint)? == previous.sessions
+            {
+                ensure!(!self.quitting.load(Ordering::Acquire), "应用正在退出");
+                previous.endpoint.stop_instance(dir)?;
+            }
+        }
         let endpoint = Endpoint::ensure_until_quit(dir, || self.quitting.load(Ordering::Acquire))?;
+        let info = endpoint.action("desktop-info", &json!({}))?;
+        if info["desktop_protocol"].as_u64() != Some(crate::mcp::DESKTOP_PROTOCOL) {
+            return Ok(Connection::Upgrade(Incompatible {
+                version: info["version"].as_str().unwrap_or("未知").to_owned(),
+                sessions: active_sessions(&endpoint)?,
+                endpoint,
+            }));
+        }
         *attached = true;
-        Ok(endpoint)
+        Ok(Connection::Ready(endpoint))
     }
 
     pub fn stop(&self, dir: &Path) {
@@ -37,6 +104,7 @@ struct Startup {
     dir: PathBuf,
     launch: Arc<Launch>,
     error: Option<String>,
+    incompatible: Option<Incompatible>,
     icon: Arc<Image>,
     retry: FocusHandle,
 }
@@ -59,6 +127,7 @@ pub fn open(dir: PathBuf, launch: Arc<Launch>, cx: &mut App) -> Result<()> {
                     dir,
                     launch,
                     error: None,
+                    incompatible: None,
                     retry: cx.focus_handle().tab_index(0).tab_stop(true),
                     icon: Arc::new(Image::from_bytes(
                         ImageFormat::Png,
@@ -85,7 +154,7 @@ pub fn open(dir: PathBuf, launch: Arc<Launch>, cx: &mut App) -> Result<()> {
                     }
                 })
                 .detach();
-                view.start(w, cx);
+                view.start(None, w, cx);
                 view
             })
         },
@@ -94,21 +163,31 @@ pub fn open(dir: PathBuf, launch: Arc<Launch>, cx: &mut App) -> Result<()> {
 }
 
 impl Startup {
-    fn start(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn start(&mut self, restart: Option<Incompatible>, window: &Window, cx: &mut Context<Self>) {
         self.error = None;
+        self.incompatible = None;
         cx.notify();
         let dir = self.dir.clone();
         let launch = self.launch.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { launch.connect(&dir) })
+                .spawn(async move { launch.connect(&dir, restart) })
                 .await;
             let _ = this.update_in(cx, |v, w, cx| {
-                match result
-                    .and_then(|endpoint| open_terminal(v.dir.clone(), endpoint, minimized(w), cx))
-                {
-                    Ok(()) => w.remove_window(),
+                match result.and_then(|connection| match connection {
+                    Connection::Ready(endpoint) => {
+                        open_terminal(v.dir.clone(), endpoint, minimized(w), cx)?;
+                        Ok(None)
+                    }
+                    Connection::Upgrade(info) => Ok(Some(info)),
+                }) {
+                    Ok(None) => w.remove_window(),
+                    Ok(Some(info)) => {
+                        v.error = Some(info.message());
+                        v.incompatible = Some(info);
+                        cx.notify();
+                    }
                     Err(error) => {
                         v.error = Some(format!("{error:#}"));
                         w.focus(&v.retry);
@@ -177,6 +256,25 @@ impl Render for Startup {
                             .unwrap_or_else(|| "正在连接本地后台…".into()),
                     ),
             )
+            .when(self.incompatible.is_some(), |root| {
+                root.child(
+                    div()
+                        .id("upgrade-service")
+                        .mt(px(10.))
+                        .px(px(14.))
+                        .py(px(6.))
+                        .rounded(px(5.))
+                        .bg(rgb(0xb5e68b))
+                        .text_color(rgb(0x152010))
+                        .cursor_pointer()
+                        .child("重启后台并使用此版本")
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if let Some(old) = v.incompatible.take() {
+                                v.start(Some(old), w, cx);
+                            }
+                        })),
+                )
+            })
             .when(self.error.is_some(), |root| {
                 root.child(
                     div()
@@ -193,7 +291,7 @@ impl Render for Startup {
                         .child("重新尝试")
                         .on_click(cx.listener(|v, _, w, cx| {
                             if v.error.is_some() {
-                                v.start(w, cx);
+                                v.start(None, w, cx);
                             }
                         })),
                 )
@@ -219,5 +317,72 @@ impl Render for Startup {
                         .on_click(|_, _, cx| cx.quit()),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Launch, Connection, json};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn incompatible_service_is_identified_without_stopping_active_shells() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().to_owned();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(
+            dir.join("service.json"),
+            json!({"port":socket.local_addr().unwrap().port(),"pid":77,"token":"fixture"})
+                .to_string(),
+        )
+        .unwrap();
+        let health = json!({"service":"bastion-bridge-gpui","pid":77,"workspace":dir});
+        let server = std::thread::spawn(move || {
+            for (path, response) in [
+                ("/health", health),
+                ("/api/desktop-info", json!({"version":"0.2.43"})),
+                (
+                    "/api/mcp-call",
+                    json!({"sessions":[
+                {"name":"GPU","session_id":"gpu","connection_id":"one","state":"manual"},
+                {"name":"Offline","state":"disconnected"}]}),
+                ),
+            ] {
+                let (mut stream, _) = socket.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.split_whitespace().nth(1), Some(path));
+                let mut size = 0;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(n) = line.strip_prefix("Content-Length: ") {
+                        size = n.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; size]).unwrap();
+                let body = response.to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let launch = Launch::default();
+        let Connection::Upgrade(old) = launch.connect(&dir, None).unwrap() else {
+            panic!("expected upgrade prompt")
+        };
+        assert_eq!(old.version, "0.2.43");
+        assert_eq!(old.sessions.len(), 1);
+        assert!(old.message().contains("GPU"));
+        assert!(!*launch.attached.lock().unwrap());
+        server.join().unwrap();
     }
 }

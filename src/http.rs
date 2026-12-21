@@ -1,9 +1,15 @@
-use crate::{service::Service, session::Hub, store};
+use crate::{
+    agent_access::{HttpSettings, Registry},
+    mcp,
+    service::Service,
+    session::Hub,
+    store,
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
+    net::{Shutdown, TcpStream},
     path::Path,
     sync::{
         Arc,
@@ -13,13 +19,27 @@ use std::{
 };
 
 const MAX_BODY: usize = 1_000_000;
+const MAX_DOCUMENT: usize = 7 * 1024 * 1024;
 
 fn headers(stream: &mut TcpStream, status: u16, mime: &str, size: Option<usize>) -> Result<()> {
     write!(
         stream,
         "HTTP/1.1 {status} {}\r\nContent-Type: {mime}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n",
-        if status == 200 { "OK" } else { "Error" }
+        match status {
+            200 => "OK",
+            202 => "Accepted",
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            415 => "Unsupported Media Type",
+            _ => "Error",
+        }
     )?;
+    if status == 401 {
+        write!(stream, "WWW-Authenticate: Bearer realm=\"BastionTerm\"\r\n")?;
+    }
     if let Some(n) = size {
         write!(stream, "Content-Length: {n}\r\n")?;
     }
@@ -41,10 +61,16 @@ fn json_response(stream: &mut TcpStream, status: u16, value: Value) -> Result<()
 }
 fn forbidden(reader: &mut BufReader<TcpStream>, reason: &str, length: Option<usize>) -> Result<()> {
     json_response(reader.get_mut(), 403, json!({"error":reason}))?;
+    drain_request(reader, length)
+}
+
+fn drain_request(reader: &mut BufReader<TcpStream>, length: Option<usize>) -> Result<()> {
     // Closing a Windows socket with unread request bytes can reset the
     // connection before the client receives the response.
     reader.get_ref().shutdown(Shutdown::Write)?;
-    let Some(mut remaining @ 1..=MAX_BODY) = length else { return Ok(()) };
+    let Some(mut remaining @ 1..=MAX_DOCUMENT) = length else {
+        return Ok(());
+    };
     let deadline = Instant::now() + Duration::from_millis(250);
     while remaining > 0 {
         let timeout = deadline.saturating_duration_since(Instant::now());
@@ -87,26 +113,135 @@ pub fn handle(stream: TcpStream, service: &Service, token: &str, port: u16) -> R
             .and_then(|h| std::str::from_utf8(h.value).ok())
             .unwrap_or("")
     };
-    let host = header("host");
-    let post = req.method == Some("POST");
-    let rejection = if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
-        Some("Invalid Host")
-    } else if post
-        && (header("Origin") != format!("http://{host}") || header("X-Terminal-Token") != token)
-    {
-        Some("Invalid origin or token")
-    } else {
-        None
-    };
-    if let Some(reason) = rejection {
-        return forbidden(&mut reader, reason, header("Content-Length").parse().ok());
-    }
     let path = req.path.context("请求缺少路径")?;
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let host = header("host");
+    let post = req.method == Some("POST");
+    let length = header("Content-Length").parse::<usize>().ok();
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return forbidden(&mut reader, "Invalid Host", length);
+    }
+    let origin = format!("http://{host}");
+    if path == "/mcp" {
+        if req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("Origin") && h.value != origin.as_bytes())
+        {
+            return forbidden(&mut reader, "Invalid Origin", length);
+        }
+        let bearer = header("Authorization")
+            .strip_prefix("Bearer ")
+            .unwrap_or("");
+        if !service.access.valid(bearer) {
+            json_response(reader.get_mut(), 401, json!({"error":"Invalid MCP token"}))?;
+            return drain_request(&mut reader, length);
+        }
+        if !post {
+            return respond(reader.get_mut(), 405, "text/plain", b"Use POST");
+        }
+        if req.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("MCP-Protocol-Version")
+                && !mcp::HTTP_VERSIONS.iter().any(|v| v.as_bytes() == h.value)
+        }) {
+            json_response(
+                reader.get_mut(),
+                400,
+                mcp::rpc_error(&Value::Null, -32600, "Unsupported MCP protocol version"),
+            )?;
+            return drain_request(&mut reader, length);
+        }
+        if !header("Content-Type")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+        {
+            respond(
+                reader.get_mut(),
+                415,
+                "text/plain",
+                b"Expected application/json",
+            )?;
+            return drain_request(&mut reader, length);
+        }
+        let Some(n @ 1..=MAX_DOCUMENT) = length else {
+            return respond(
+                reader.get_mut(),
+                400,
+                "text/plain",
+                b"Invalid Content-Length",
+            );
+        };
+        let mut data = vec![0; n];
+        reader.read_exact(&mut data)?;
+        let q: Value = match serde_json::from_slice(&data) {
+            Ok(q) => q,
+            Err(_) => {
+                return json_response(
+                    reader.get_mut(),
+                    400,
+                    mcp::rpc_error(&Value::Null, -32700, "Parse error"),
+                );
+            }
+        };
+        let valid_id = q
+            .get("id")
+            .is_some_and(|id| id.is_string() || id.is_i64() || id.is_u64());
+        let method = q.get("method").and_then(Value::as_str);
+        let valid = q["jsonrpc"] == "2.0"
+            && match method {
+                Some(_) => {
+                    (q.get("id").is_none() || valid_id)
+                        && q.get("result").is_none()
+                        && q.get("error").is_none()
+                }
+                None => valid_id && (q.get("result").is_some() ^ q.get("error").is_some()),
+            };
+        if !valid {
+            return json_response(
+                reader.get_mut(),
+                400,
+                mcp::rpc_error(&Value::Null, -32600, "Invalid Request"),
+            );
+        }
+        if method.is_none() || !valid_id {
+            return respond(reader.get_mut(), 202, "application/json", b"");
+        }
+        if let Some(reply) = mcp::dispatch(&q, service, bearer) {
+            return json_response(reader.get_mut(), 200, reply);
+        }
+        unreachable!("validated MCP request has an id");
+    }
+    // Never treat a request carrying MCP credentials as a browser request.
+    // The old desktop-info probe uses both headers and only returns a template.
+    if path != "/api/desktop-info"
+        && req
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("Authorization"))
+    {
+        return forbidden(
+            &mut reader,
+            "MCP credentials are only valid on /mcp",
+            length,
+        );
+    }
+    if path == "/api/agents" && header("X-MCP-Admin") != service.access.admin {
+        return forbidden(&mut reader, "Desktop authorization required", length);
+    }
+    if post && (header("Origin") != origin || header("X-Terminal-Token") != token) {
+        return forbidden(&mut reader, "Invalid origin or token", length);
+    }
     if post {
         let result = (|| {
             let n = header("Content-Length").parse::<usize>()?;
-            ensure!((1..=MAX_BODY).contains(&n), "请求大小无效");
+            let limit = match path {
+                "/api/file-save" | "/api/profiles-import" | "/api/agents" => MAX_DOCUMENT,
+                _ => MAX_BODY,
+            };
+            ensure!((1..=limit).contains(&n), "请求大小无效");
             let mut data = vec![0; n];
             reader.read_exact(&mut data)?;
             service.action(
@@ -116,7 +251,11 @@ pub fn handle(stream: TcpStream, service: &Service, token: &str, port: u16) -> R
         })();
         return match result {
             Ok(v) => json_response(reader.get_mut(), 200, v),
-            Err(e) => json_response(reader.get_mut(), 400, json!({"error":e.to_string()})),
+            Err(e) => json_response(
+                reader.get_mut(),
+                400,
+                json!({"error":e.to_string(),"guidance":crate::service::guidance(&e.to_string())}),
+            ),
         };
     }
     let stream = reader.get_mut();
@@ -148,9 +287,15 @@ pub fn handle(stream: TcpStream, service: &Service, token: &str, port: u16) -> R
                 .replace("__DESKTOP_MODE__", "true")
                 .as_bytes(),
         ),
+        "/hosts.js" => asset!("hosts.js", "application/javascript"),
+        "/hosts.css" => asset!("hosts.css", "text/css"),
+        "/files.js" => asset!("files.js", "application/javascript"),
+        "/files.css" => asset!("files.css", "text/css"),
         "/style.css" => asset!("style.css", "text/css"),
         "/skins.js" => asset!("skins.js", "application/javascript"),
         "/app.js" => asset!("app.js", "application/javascript"),
+        "/reuse.js" => asset!("reuse.js", "application/javascript"),
+        "/workspace.js" => asset!("workspace.js", "application/javascript"),
         "/vendor/xterm.js" => asset!("xterm.js", "application/javascript"),
         "/vendor/fit.js" => asset!("addon-fit.js", "application/javascript"),
         "/vendor/xterm.css" => asset!("xterm.css", "text/css"),
@@ -201,19 +346,19 @@ pub fn serve(dir: &Path) -> Result<()> {
         }
         return Err(e.into());
     }
-    let listener = (8767..8800)
-        .find_map(|p| TcpListener::bind(("127.0.0.1", p)).ok())
-        .context("8767–8799 端口已占用")?;
+    let (listener, settings) = HttpSettings::bind(dir)?;
     let port = listener.local_addr()?.port();
     let token = uuid::Uuid::new_v4().simple().to_string();
     let service = Arc::new(Service {
-        hub: Hub::new(dir.into())?,
+        workspace:crate::workspace::Workspace::load(dir),
+        hub: Arc::new(Hub::new(dir.into())?),
+        access: Arc::new(Registry::new(settings)),
         url: format!("http://127.0.0.1:{port}"),
         stop: AtomicBool::new(false),
     });
     store::save(
         &dir.join("service.json"),
-        &json!({"token":token,"port":port,"pid":std::process::id()}),
+        &json!({"token":token,"port":port,"pid":std::process::id(),"admin":service.access.admin}),
     )?;
     listener.set_nonblocking(true)?;
     while !service.stop.load(Ordering::Acquire) {

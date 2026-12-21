@@ -60,7 +60,19 @@ impl Parser {
 
     /// Resizes the terminal.
     pub fn set_size(&mut self, rows: u16, cols: u16) {
-        self.screen.set_size(rows, cols);
+        self.set_size_with_anchors(rows, cols, &mut []);
+    }
+
+    /// Resize and map retained buffer positions through the same soft wraps as
+    /// the cursor. Rows are relative to the oldest retained row (not viewport
+    /// rows). Positions lost to trimming or truncation are replaced by None.
+    pub fn set_size_with_anchors(
+        &mut self,
+        rows: u16,
+        cols: u16,
+        positions: &mut [Option<(usize, u16)>],
+    ) {
+        self.screen.set_size(rows, cols, positions);
     }
 
     /// Clears the visible buffer and its history while preserving the cursor line

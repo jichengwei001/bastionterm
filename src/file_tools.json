@@ -1,0 +1,291 @@
+{
+  "tools": [
+    {
+      "name": "ssh_file_list",
+      "description": "List a directory over the visible SSH terminal, optionally searching recursively. Page via result.next_offset. Queued or running tasks return id. Continue via ssh_file_poll, never resubmit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this host. No traversal components."
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional recursive name search."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_read",
+      "description": "Read a bounded UTF-8 byte window or tail via this terminal. Page via result.next_offset. Returns result.sha256 on editable files. Queued or running tasks return id. Continue via ssh_file_poll, never resubmit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this host. No traversal components."
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "head",
+              "tail"
+            ]
+          },
+          "length": {
+            "type": "integer",
+            "minimum": 4,
+            "maximum": 262144,
+            "description": "Byte window, default 65536."
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "path"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_write",
+      "description": "Create a UTF-8 file, or replace existing UTF-8 content only with its current sha256. Edits create a backup. The local user can inspect the change. Queued or running tasks return id. Continue via ssh_file_poll, never resubmit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this host. No traversal components."
+          },
+          "text": {
+            "type": "string",
+            "description": "Full UTF-8 content, up to 1 MiB."
+          },
+          "sha256": {
+            "type": "string",
+            "minLength": 64,
+            "description": "Current version from ssh_file_read. Omit to create a new file only."
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "path",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_upload",
+      "description": "Upload a single file from the user-enabled exchange/<agent_id>/upload/ to a NEW absolute remote file on this terminal. SHA-256 checked before publish. Queued or running tasks return id. Continue via ssh_file_poll, never resubmit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this host. No traversal components."
+          },
+          "local_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Single safe filename directly in your per-agent exchange directory. No paths, symlinks or overwrites."
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "path",
+          "local_name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_download",
+      "description": "Download a regular file over the terminal, verify SHA-256 and publish it as a new file under user-enabled exchange/<agent_id>/download/. Queued or running tasks return id. Continue via ssh_file_poll, never resubmit.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Absolute path on this host. No traversal components."
+          },
+          "local_name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Single safe filename directly in your per-agent exchange directory. No paths, symlinks or overwrites."
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "path",
+          "local_name"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_poll",
+      "description": "Read status, progress and result for your own queued or recently completed file operation. Failed or disconnected writes must be checked before retrying.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "File task ID returned by this tool group."
+          },
+          "wait": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 25,
+            "description": "Seconds to wait, 0 returns immediately. Timeout does not cancel."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_file_cancel",
+      "description": "Cancel your own pending or running file task at the next safe boundary. Check final status via ssh_file_poll.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Explicit SSH session ID."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "File task ID returned by this tool group."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

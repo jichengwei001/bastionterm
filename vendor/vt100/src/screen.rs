@@ -164,11 +164,21 @@ impl Screen {
         }
     }
 
-    pub(crate) fn set_size(&mut self, rows: u16, cols: u16) {
+    pub(crate) fn set_size(
+        &mut self,
+        rows: u16,
+        cols: u16,
+        positions: &mut [Option<(usize, u16)>],
+    ) {
         self.frozen = None;
-        self.grid.set_size(crate::grid::Size { rows, cols });
-        self.alternate_grid
-            .set_size(crate::grid::Size { rows, cols });
+        let size = crate::grid::Size { rows, cols };
+        if self.alternate_screen() {
+            self.grid.set_size(size, &mut []);
+            self.alternate_grid.set_size(size, positions);
+        } else {
+            self.grid.set_size(size, positions);
+            self.alternate_grid.set_size(size, &mut []);
+        }
     }
 
     /// Returns the current size of the terminal.

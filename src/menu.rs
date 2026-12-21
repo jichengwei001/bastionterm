@@ -147,7 +147,7 @@ mod native {
             while let Some(id) = events.recv().await {
                 match id.as_ref() {
                     "quit" | "quit-bridge" => {
-                        let _ = cx.update(|cx| cx.quit());
+                        let _ = window.update(cx, |v,w,cx|v.request_quit(w,cx));
                     }
                     "show-terminal" => {
                         let _ = cx.update(crate::show);

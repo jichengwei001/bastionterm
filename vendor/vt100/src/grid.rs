@@ -63,13 +63,26 @@ impl Grid {
         self.size
     }
 
-    pub fn set_size(&mut self, size: Size) {
+    pub fn set_size(&mut self, size: Size, positions: &mut [Option<(usize, u16)>]) {
+        let old_rows = self.scrollback.len() + self.rows.len();
+        for point in positions.iter_mut() {
+            if point.is_some_and(|(row, col)| row >= old_rows || col >= self.size.cols) {
+                *point = None;
+            }
+        }
         if self.scroll_bottom == self.size.rows - 1 {
             self.scroll_bottom = size.rows - 1;
         }
         if self.scrollback_len > 0 && !self.rows.is_empty() && size.cols >= 2 {
-            self.resize_primary(size);
+            self.resize_primary(size, positions);
         } else {
+            for point in positions {
+                if point.is_some_and(|(row, col)| {
+                    row >= self.scrollback.len() + usize::from(size.rows) || col >= size.cols
+                }) {
+                    *point = None;
+                }
+            }
             for row in &mut self.rows {
                 row.resize(size.cols, crate::cell::Cell::default());
             }
@@ -101,16 +114,18 @@ impl Grid {
         self.col_clamp();
     }
 
-    fn resize_primary(&mut self, size: Size) {
+    fn resize_primary(&mut self, size: Size, positions: &mut [Option<(usize, u16)>]) {
         use crate::reflow::{rewrap, Anchor};
         let base = self.scrollback.len();
         let cursor_row = base + usize::from(self.pos.row);
-        let mut anchors = [
+        let mut anchors = vec![
             Anchor::new(cursor_row, self.pos.col),
             Anchor::new(base + usize::from(self.saved_pos.row), self.saved_pos.col),
             Anchor::new(base.saturating_sub(self.scrollback_offset), 0),
             Anchor::new(base, 0),
         ];
+        let first_external = anchors.len();
+        anchors.extend(positions.iter().flatten().map(|&(row, col)| Anchor::new(row, col)));
         let mut lines = std::mem::take(&mut self.scrollback);
         lines.extend(std::mem::take(&mut self.rows));
         if size.cols != self.size.cols {
@@ -128,10 +143,21 @@ impl Grid {
         }
         let new_base = lines.len().saturating_sub(height).min(anchors[0].row);
         lines.truncate(new_base + height);
+        let dropped = new_base.saturating_sub(self.scrollback_len);
+        for (point, anchor) in positions.iter_mut().filter(|p| p.is_some())
+            .zip(&anchors[first_external..])
+        {
+            *point = if (dropped..lines.len()).contains(&anchor.row) {
+                Some((anchor.row - dropped, anchor.col))
+            } else {
+                None
+            };
+        }
         self.rows = lines.split_off(new_base).into();
         self.rows
             .resize_with(height, || crate::row::Row::new(size.cols));
-        lines.drain(..new_base.saturating_sub(self.scrollback_len));
+        lines.drain(..dropped);
+        self.trimmed_rows = self.trimmed_rows.saturating_add(dropped);
         self.scrollback = lines;
         if self.scrollback_offset > 0 {
             self.scrollback_offset = new_base

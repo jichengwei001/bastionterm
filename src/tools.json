@@ -2,7 +2,7 @@
   "tools": [
     {
       "name": "ssh_start_web",
-      "description": "Start or reuse the desktop background service. Return its actual local web URL; desktop manages the port automatically.",
+      "description": "Return the web terminal URL for the current local service.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -12,7 +12,7 @@
     },
     {
       "name": "ssh_list_profiles",
-      "description": "List saved SSH connection profiles and whether a password is saved. Never returns passwords. Use the requested target profile_id with ssh_connect. If none exist, call ssh_start_web and ask the user to add one in \u8fde\u63a5\u914d\u7f6e.",
+      "description": "List saved SSH profiles, password or publickey authentication, and whether a secret is saved. Never returns passwords. Use the requested target profile_id with ssh_connect. If none exist, call ssh_start_web and ask the user to add one in 连接配置.",
       "inputSchema": {
         "type": "object",
         "properties": {},
@@ -22,7 +22,7 @@
     },
     {
       "name": "ssh_connect",
-      "description": "Connect or reconnect a disconnected SSH session using a saved profile and local credentials file. Also starts the web UI and broker if stopped. Idempotently reuses an existing matching session; never replaces another target or takes control from the user. On owner=human, wait for the user. After reconnecting, check remote state; never automatically replay interrupted commands. No password argument is accepted; use the web UI for credentials.",
+      "description": "Connect or reconnect a disconnected SSH session using a saved profile and local credentials file. Idempotently reuses an existing matching session; never replaces another target or takes control from the user. On owner=human, wait for the user. After reconnecting, check remote state; never automatically replay interrupted commands. No password argument is accepted; use the web UI for credentials.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -56,6 +56,11 @@
             "type": "string",
             "description": "Exact session_id returned by ssh_connect or ssh_list_sessions",
             "minLength": 1
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
           }
         },
         "required": [
@@ -66,7 +71,7 @@
     },
     {
       "name": "ssh_execute",
-      "description": "Execute a Bash command in the persistent PTY. cwd/env persist; output merges stdout/stderr. Commands run serially. If running, use ssh_poll; never replay an uncertain command. Do not change terminal settings, shell options, traps, prompts, or __agent_* variables. Use a subshell for exit, exec, set -e, or interactive programs. Output is bounded to the latest 2M characters.",
+      "description": "Execute a Bash command in the persistent PTY. cwd/env persist; output merges stdout/stderr. Commands run serially. Use plain sudo for interactive authentication. On waiting_for_password, ask the user to enter the password in the terminal dialog, never in chat. Resume with ssh_poll on the same id and offset. If running, use ssh_poll; never replay an uncertain command. Do not change terminal settings, shell options, traps, prompts, or __agent_* variables. Keep all operations in this visible foreground terminal. Never start a detached job or open a second channel. For confirmation or verification, wait for the user to take over. Output is bounded to the latest 2M characters. A queued task has not started yet. Poll the same id until completed. Check handoff and cwd before continuing after manual control.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -83,6 +88,16 @@
             "default": 10,
             "minimum": 0,
             "maximum": 25
+          },
+          "cwd": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Optional absolute working directory on the selected host. The same foreground shell will change directory before running the command."
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
           }
         },
         "required": [
@@ -94,7 +109,7 @@
     },
     {
       "name": "ssh_poll",
-      "description": "Read a command result. Supply previous offset for incremental output. Waiting does not cancel.",
+      "description": "Read a command result. Supply previous offset for incremental output. Waiting does not cancel. On waiting_for_password, wait for the user in BastionTerm and poll the same id later. Never send credentials or repeat the command.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -115,6 +130,11 @@
             "default": 0,
             "minimum": 0,
             "maximum": 25
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
           }
         },
         "required": [
@@ -137,6 +157,11 @@
           },
           "id": {
             "type": "string"
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
           }
         },
         "required": [
@@ -156,10 +181,66 @@
             "type": "string",
             "description": "Exact session_id returned by ssh_connect or ssh_list_sessions",
             "minLength": 1
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
           }
         },
         "required": [
           "session_id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ssh_output",
+      "description": "Read previously captured command output without contacting the host. Use zero-based line and limit, tail, or query with context. Respect truncated and next_line.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "query": {
+            "type": "string",
+            "minLength": 1
+          },
+          "line": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2000000
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "tail": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500
+          },
+          "context": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 10
+          },
+          "connection_id": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Pass the connection_id returned by ssh_connect to reject work after reconnect. Verify any uncertain previous result first."
+          }
+        },
+        "required": [
+          "session_id",
+          "id"
         ],
         "additionalProperties": false
       }

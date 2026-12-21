@@ -1,3 +1,4 @@
+mod editor;
 // Adapted from GPUI 0.2.2 examples/input.rs, Apache-2.0.
 use std::ops::Range;
 
@@ -36,7 +37,9 @@ actions!(
 );
 
 pub struct TextInput {
+    editor: Option<editor::Editor>,
     secret: bool,
+    compact: bool,
     port: bool,
     name: bool,
     focus_handle: FocusHandle,
@@ -132,11 +135,11 @@ impl TextInput {
     }
 
     fn home(&mut self, _: &Home, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(0, cx);
+        self.move_to(self.line_edge(false), cx);
     }
 
     fn end(&mut self, _: &End, _: &mut Window, cx: &mut Context<Self>) {
-        self.move_to(self.content.len(), cx);
+        self.move_to(self.line_edge(true), cx);
     }
 
     fn state(&self) -> FieldState {
@@ -334,7 +337,7 @@ impl TextInput {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             self.replace(
                 self.selected_range.clone(),
-                &text.replace(['\r', '\n'], ""),
+                &if self.editor.is_some(){text.replace("\r\n","\n")}else{text.replace(['\r','\n'],"")},
                 Edit::Separate,
                 cx,
             );
@@ -377,6 +380,7 @@ impl TextInput {
             return 0;
         }
 
+        if self.editor.is_some(){ return self.edit_hit(position).unwrap_or(0); }
         let (Some(bounds), Some(line)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
         else {
             return 0;
@@ -464,9 +468,11 @@ impl TextInput {
     }
 
     pub fn new(field: &str, value: String, placeholder: &str, cx: &mut Context<Self>) -> Self {
-        let end = value.len();
+        let end = if field=="editor" {0}else{value.len()};
         Self {
+            editor: (field=="editor").then(Default::default),
             secret: field == "password",
+            compact: field == "search",
             port: field == "port",
             name: field == "name",
             focus_handle: cx.focus_handle().tab_stop(true),
@@ -499,6 +505,7 @@ impl TextInput {
         self.move_to(self.content.len(), cx);
     }
 
+    pub fn load_document(&mut self,text:String,cx:&mut Context<Self>){self.load_value(text,true,cx);self.move_to(0,cx);}
     pub fn clear_secret(&mut self, cx: &mut Context<Self>) {
         debug_assert!(self.secret);
         self.load_value(String::new(), true, cx);
@@ -648,8 +655,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
+        if self.editor.is_some(){return self.edit_caret(range.start);}
+        let last_layout = self.last_layout.as_ref()?;
         let range = self.display_index(range.start)..self.display_index(range.end);
         Some(Bounds::from_corners(
             point(
@@ -669,6 +677,7 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.editor.is_some(){return Some(self.offset_to_utf16(self.edit_hit(point)?));}
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
 
@@ -916,9 +925,9 @@ impl Render for TextInput {
             .on_action(cx.listener(|f, _: &DeleteToStart, _, cx| f.delete_until(0, cx)))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
-            .on_action(cx.listener(|field, _: &SelectHome, _, cx| field.select_to(0, cx)))
+            .on_action(cx.listener(|field, _: &SelectHome, _, cx| field.select_to(field.line_edge(false), cx)))
             .on_action(
-                cx.listener(|field, _: &SelectEnd, _, cx| field.select_to(field.content.len(), cx)),
+                cx.listener(|field, _: &SelectEnd, _, cx| field.select_to(field.line_edge(true), cx)),
             )
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
@@ -934,10 +943,13 @@ impl Render for TextInput {
             .w_full()
             .overflow_hidden()
             .px(px(10.))
-            .py(px(10.))
+            .py(px(if self.compact { 3. } else { 10. }))
             .line_height(px(if cfg!(windows) { 15.33 } else { 16. }))
-            .text_size(px(12.))
-            .child(
+            .text_size(px(12.));
+        if self.editor.is_some(){
+            return input.size_full().p_0().on_key_down(cx.listener(Self::editor_key)).child(self.editor_view(cx));
+        }
+        input=input.child(
                 div()
                     .flex_1()
                     .min_w_0()

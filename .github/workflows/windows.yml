@@ -28,7 +28,7 @@ jobs:
         run: |
           $zip = Get-Item dist/*-windows-x64.zip
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath "$env:RUNNER_TEMP/package"
-          python checks/mcp-stdio.py "$env:RUNNER_TEMP/package/BastionTerm.exe"
+          python checks/mcp-http.py "$env:RUNNER_TEMP/package/BastionTerm.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: bastionterm-windows-x64

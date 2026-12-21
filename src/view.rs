@@ -1,4 +1,10 @@
+mod workbench;
+mod assist;
 mod files;
+mod hosts;
+mod access;
+mod queue;
+mod search;
 use crate::{
     display,
     field::TextInput,
@@ -27,7 +33,13 @@ fn items(v: &Value) -> &[Value] {
 fn state_label(v: &Value) -> &'static str {
     match str_at(v, "state") {
         "disconnected" => "已断开",
-        _ if v["owner"] == "human" => "你在操作",
+        _ if v["waiting_for_password"] == true => "等待密码",
+        _ if v["waiting_for"] == "verification" => "等待验证",
+        _ if v["waiting_for"] == "confirmation" => "等待确认",
+        _ if v["owner"] == "human" => "人工操作",
+        _ if v["paused"] == true => "已暂停",
+        _ if v["queue_depth"].as_u64().unwrap_or(0)>0 => "等待空闲",
+        _ if v["file_operation"] == true => "文件操作",
         "ready" => "就绪",
         "busy" => "执行中",
         "connecting" => "连接中",
@@ -136,6 +148,11 @@ fn hover_tip(
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum Dialog {
     None,
+    Assist,
+    Handoff,
+    Bench,
+    Sudo,
+    File,
     Profiles,
     Skins,
     Mcp,
@@ -192,8 +209,10 @@ impl TerminalFullscreen {
 
 #[derive(Clone)]
 enum Confirm {
-    Close(String, String),
+    Close(String, String,Value,Value),
+    Quit(Value),
     Delete(String, String),
+    Paste(String, Value, String),
 }
 struct Call {
     client: Endpoint,
@@ -281,6 +300,8 @@ pub struct View {
     sessions: Vec<Value>,
     jobs: Vec<Value>,
     history_previews: Option<(Pixels, Vec<(SharedString, SharedString)>)>,
+    work: workbench::Controls,
+    assist: assist::Assist,
     history_text: crate::history_text::HistoryText,
     history_focus: FocusHandle,
     offset: u64,
@@ -294,10 +315,19 @@ pub struct View {
     theme: Theme,
     history: bool,
     files: files::Panel,
+    hosts: hosts::Panel,
+    access: access::Panel,
+    hosts_open: bool,
+    left_width: f32,
+    right_width: f32,
+    resizing: Option<bool>,
+    transfers: queue::Center,
     history_hovered: bool,
     fullscreen: TerminalFullscreen,
     consumed_escape: bool,
     dialog: Dialog,
+    sudo_id: String,
+    sudo_submitted: bool,
     confirm: Option<Confirm>,
     confirm_buttons: [FocusHandle; 2],
     modal_dismiss: FocusHandle,
@@ -307,6 +337,8 @@ pub struct View {
     profiles: Vec<Value>,
     profile: Value,
     fields: Vec<Entity<TextInput>>,
+    key_path: String,
+    search: search::Search,
     chooser: bool,
     save: bool,
     remember: bool,
@@ -410,6 +442,8 @@ impl View {
                         v.validation = None;
                         cx.notify();
                     }
+                    v.persist_layout();
+                    v.tick_telemetry(cx);
                     while let Ok(reply) = v.replies.try_recv() {
                         v.receive(reply, window, cx);
                         cx.notify();
@@ -417,7 +451,7 @@ impl View {
                     (
                         v.endpoint.clone(),
                         v.terminal_generation,
-                        json!({"session_id":v.selected,"offset":v.offset}),
+                        json!({"session_id":v.selected,"offset":v.offset,"connection_id":v.connection,"window_id":"desktop"}),
                         v.dir.clone(),
                     )
                 }) else {
@@ -486,14 +520,20 @@ impl View {
         .detach();
         let config_area = cx.new(crate::config_text::ConfigText::new);
         cx.observe(&config_area, |_, _, cx| cx.notify()).detach();
+        let work=workbench::Controls::new(&dir,cx);
+        let layout=work.layout.clone();
+        let mut files=files::Panel::new(cx);
+        files.open=layout.files;
         Self {
-            dir,
+            work,
+            assist: assist::Assist::new(&dir,window),
+            dir:dir.clone(),
             #[cfg(target_os = "macos")]
             disabled_colors: Default::default(),
             endpoint,
             requests,
             replies,
-            selected: String::new(),
+            selected: layout.selected,
             terminal_generation: 0,
             state: Value::Null,
             sessions: vec![],
@@ -512,21 +552,32 @@ impl View {
             dialog_origin: None,
             confirm_origin: None,
             theme,
-            history: false,
-            files: Default::default(),
+            history: layout.history,
+            files,
+            hosts: hosts::Panel::new(cx),
+            access: Default::default(),
+            hosts_open: layout.hosts,
+            left_width: layout.left,
+            right_width: layout.right,
+            resizing: None,
+            transfers: Default::default(),
             history_hovered: false,
             fullscreen: TerminalFullscreen::Off,
             consumed_escape: false,
             dialog: Dialog::None,
+            sudo_id: String::new(),
+            sudo_submitted: false,
             confirm: None,
             confirm_buttons: [cx.focus_handle(), cx.focus_handle()],
             modal_dismiss: cx.focus_handle().tab_stop(true),
             dialog_scroll: ScrollHandle::new(),
             validation: None,
             target_changes: Vec::new(),
-            profiles: vec![],
+            profiles: if layout.hosts {store::list(&dir).ok().map(|v|items(&v["profiles"]).to_vec()).unwrap_or_default()}else{vec![]},
             profile: Value::Null,
             fields: vec![],
+            key_path: String::new(),
+            search: Default::default(),
             chooser: false,
             save: true,
             remember: true,
@@ -603,7 +654,8 @@ impl View {
     }
 
     fn select(&mut self, id: &str) {
-        self.files_reset();
+        self.search = Default::default();
+        self.park_files();
         self.last_fit = None;
         self.reported_focus = None;
         self.mouse_buttons = 0;
@@ -619,6 +671,7 @@ impl View {
             .unwrap_or(Value::Null);
         self.connection = Value::Null;
         self.offset = 0;
+        self.assist.reset();
         self.jobs.clear();
         self.history_previews = None;
         self.history_text = Default::default();
@@ -636,9 +689,11 @@ impl View {
     }
     fn update_snapshot(&mut self, mut v: Value, cx: &mut Context<Self>) {
         let sessions = items(&v["sessions"]).to_vec();
+        self.watch_sessions(&sessions,cx);
         let jobs = items(&v["jobs"]).to_vec();
         let new_stream = v["truncated"] == true;
         if new_stream || v["connection_id"] != self.connection {
+            self.assist.reset();
             self.cursor_click_started = None;
             self.reported_focus = None;
             self.mouse_buttons = 0;
@@ -664,7 +719,7 @@ impl View {
         }
         if has_data {
             let (epoch, origin) = self.parser.screen().history_origin();
-            self.parser.process(data.as_bytes());
+            self.write_marked(data, v["offset"].as_u64().unwrap_or(0), &jobs);
             let (next_epoch, next_origin) = self.parser.screen().history_origin();
             if epoch != next_epoch || origin != next_origin {
                 self.pressed_link = None;
@@ -690,10 +745,9 @@ impl View {
         if self.connection != v["connection_id"] && self.dialog == Dialog::None {
             self.clipboard_popup = None;
         }
-        if self.connection != v["connection_id"] {
+        if self.connection != v["connection_id"] || (v["state"] == "disconnected" && self.state["state"] != "disconnected") {
             self.connection = v["connection_id"].clone();
             self.files_reset();
-            if self.files.open {self.file_list(".".into(),cx);}
         }
         for k in ["sessions", "jobs", "offset", "truncated", "data"] {
             v.as_object_mut().unwrap().remove(k);
@@ -728,8 +782,13 @@ impl View {
             }
             cx.notify();
         }
+        self.follow_directory(cx);
     }
-    fn queue(&self, name: &'static str, args: Value) {
+    fn queue(&self, name: &'static str, mut args: Value) {
+        if args["session_id"]==self.selected && args.get("connection_id").is_none()
+            && self.connection.is_string() && matches!(name,"input"|"input-bytes"|"pause"|"resize"|"terminal-theme"|"takeover"|"release") {
+            args["connection_id"]=self.connection.clone();
+        }
         let _ = self.requests.send(Call {
             client: self.endpoint.clone(),
             name,
@@ -745,6 +804,9 @@ impl View {
         ) {
             self.busy = false;
         }
+        if reply.name == "sudo-reply" && reply.result.is_err() && self.selected == reply.target {
+            self.sudo_submitted = false;
+        }
         match reply.result {
             Err(e) if reply.name == "reconnect" => {
                 let name = self
@@ -758,6 +820,12 @@ impl View {
             Err(e) => self.note = e.to_string(),
             Ok(v) => match reply.name {
                 "connect" => {
+                    let _ = self.refresh_hosts();
+                    if self.dialog!=Dialog::None && self.dialog!=Dialog::Profiles || self.confirm.is_some() {
+                        self.note=format!("{} 已连接，可在完成当前操作后切换标签",str_at(&v,"name"));
+                        cx.notify();
+                        return;
+                    }
                     self.close_dialog();
                     self.select(str_at(&v, "session_id"));
                     let origin = self
@@ -792,14 +860,17 @@ impl View {
                         .unwrap_or(Value::Null);
                     let mut f = v["target"].clone();
                     f["name"] = v["name"].clone();
+                    f["key_path"] = p["key_path"].clone();
+                    f["group"]=p["group"].clone(); f["notes"]=p["notes"].clone();
                     self.fill(p, f, cx);
                     self.dialog_scroll.scroll_to_bottom();
                     let focus = self.fields[4].read(cx).focus_handle(cx);
                     let _ = window.update(cx, |_, w, _| w.focus(&focus));
                     self.note =
-                        "请补充密码以重新连接原主机。重连会创建新 shell，不会重放旧命令。".into();
+                        "请检查登录凭据后重连。重连会创建新 shell。".into();
                 }
                 "reconnect" => {
+                    let _ = self.refresh_hosts();
                     if reply.target == self.selected {
                         self.select(&reply.target);
                         self.note = "SSH 已重新连接；使用新 shell，旧命令不会重放。".into();
@@ -819,6 +890,46 @@ impl View {
             },
         }
     }
+    // A snapshot may change while the field is focused (retry, timeout,
+    // another viewer answered, or reconnect). Never reuse a previous field.
+    fn sync_sudo(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = str_at(&self.state["sudo_prompt"], "id").to_owned();
+        if self.dialog == Dialog::Sudo && self.sudo_id != id {
+            let resume = self.sudo_submitted && self.manual();
+            self.close_dialog();
+            if resume { w.focus(&self.focus); } else { w.focus(&self.page_focus); }
+        }
+        if !id.is_empty() && self.dialog == Dialog::None && self.confirm.is_none() {
+            self.clipboard_popup = None;
+            self.dialog_scroll.set_offset(Point::default());
+            self.dialog = Dialog::Sudo;
+            self.sudo_id = id;
+            self.sudo_submitted = false;
+            self.note = if self.state["sudo_prompt"]["retry"] == true {
+                "sudo 再次请求认证，请重新输入密码。".into()
+            } else { String::new() };
+            let input = cx.new(|cx| TextInput::new("password", String::new(), "输入 sudo 密码", cx));
+            w.focus(&input.focus_handle(cx));
+            self.fields = vec![input];
+        }
+    }
+    fn answer_sudo(&mut self, cancel: bool, cx: &mut Context<Self>) {
+        if self.dialog != Dialog::Sudo || self.sudo_submitted
+            || self.state["sudo_prompt"]["id"] != self.sudo_id { return; }
+        let mut args = json!({"session_id":self.selected,"connection_id":self.connection,
+            "prompt_id":self.sudo_id,"cancel":cancel});
+        if !cancel {
+            let password = &self.fields[0].read(cx).content;
+            if password.is_empty() || password.len() > 1024 || password.chars().any(char::is_control) {
+                self.note = "请输入有效的单行密码".into();
+                return;
+            }
+            args["password"] = json!(password.as_ref());
+        }
+        self.fields[0].update(cx, |f, cx| f.clear_secret(cx));
+        self.sudo_submitted = true;
+        self.queue("sudo-reply", args);
+    }
     fn close_dialog(&mut self) {
         self.dialog = Dialog::None;
         self.validation = None;
@@ -830,8 +941,9 @@ impl View {
     }
     fn fill(&mut self, profile: Value, values: Value, cx: &mut Context<Self>) {
         self.validation = None;
+        self.key_path = str_at(&values, "key_path").to_string();
         let reset_history = self.profile["id"] != profile["id"];
-        for (i, k) in ["name", "host", "port", "user", "password"]
+        for (i, k) in ["name", "host", "port", "user", "password", "key_path", "group", "notes"]
             .into_iter()
             .enumerate()
         {
@@ -847,7 +959,10 @@ impl View {
                 "password" if profile["has_password"] == true => {
                     "已保存，留空沿用；输入新密码可更新"
                 }
+                "password" if !self.key_path.is_empty() => "未加密的私钥可留空",
                 "password" => "输入 SSH 密码",
+                "key_path" => "留空使用密码登录",
+                "group" => "如 研发/测试", "notes" => "用途或负责人",
                 _ => "",
             };
             if let Some(field) = self.fields.get(i) {
@@ -865,8 +980,16 @@ impl View {
                 .iter()
                 .map(|field| {
                     cx.observe(field, |v, _, cx| {
+                        let key = v.fields[5].read(cx).content.trim().to_owned();
+                        if key != v.key_path {
+                            v.key_path = key;
+                            v.fields[4].update(cx, |field, cx| field.clear_secret(cx));
+                            v.remember = false;
+                        }
                         let hint = if v.reusable_password(cx) {
                             "已保存，留空沿用；输入新密码可更新"
+                        } else if !v.key_path.is_empty() {
+                            "未加密的私钥可留空"
                         } else {
                             "输入 SSH 密码"
                         };
@@ -877,6 +1000,7 @@ impl View {
                 .collect();
         }
         self.remember = profile.is_null() || profile["has_password"] == true;
+        self.hosts.favorite=profile["favorite"] == true;
         self.profile = profile;
         self.highlighted_profile = self.profile_index();
         self.save = true;
@@ -887,6 +1011,7 @@ impl View {
             && self.fields[1].read(cx).content.trim() == str_at(&self.profile, "host")
             && self.fields[2].read(cx).content.trim() == self.profile["port"].to_string()
             && self.fields[3].read(cx).content.trim() == str_at(&self.profile, "user")
+            && self.fields[5].read(cx).content.trim() == str_at(&self.profile, "key_path")
     }
     fn reusable_password(&self, cx: &Context<Self>) -> bool {
         self.profile["has_password"] == true && self.matches_profile_target(cx)
@@ -1043,8 +1168,8 @@ impl View {
     }
     fn submit(&mut self, connect: bool, w: &mut Window, cx: &mut Context<Self>) -> Result<()> {
         ensure!(!self.busy, "正在连接");
-        let mut args = json!({"id":self.profile["id"],"remember_password":self.remember});
-        for (k, f) in ["name", "host", "port", "user", "password"]
+        let mut args = json!({"id":self.profile["id"],"remember_password":self.remember,"favorite":self.hosts.favorite});
+        for (k, f) in ["name", "host", "port", "user", "password", "key_path", "group", "notes"]
             .iter()
             .zip(&self.fields)
         {
@@ -1086,7 +1211,7 @@ impl View {
             self.queue("connect", payload);
         } else {
             self.note = if self.profile["has_password"] == true {
-                "已保存连接配置和密码。"
+                "已保存连接配置和凭据。"
             } else {
                 "已保存连接配置。"
             }
@@ -1096,6 +1221,7 @@ impl View {
     }
     fn manual(&self) -> bool {
         self.state["state"] == "manual"
+            && self.state["waiting_for_password"] != true
             && self.state["owner"] == "human"
             && !self.busy
             && !self.reconnecting.contains(&self.selected)
@@ -1111,12 +1237,12 @@ impl View {
         for ch in text.chars() {
             buf.push(ch);
             if buf.len() >= 8192 {
-                self.queue("input", json!({"session_id":self.selected,"data":buf}));
+                self.queue("input", json!({"session_id":self.selected,"connection_id":self.connection,"data":buf}));
                 buf.clear();
             }
         }
         if !buf.is_empty() {
-            self.queue("input", json!({"session_id":self.selected,"data":buf}));
+            self.queue("input", json!({"session_id":self.selected,"connection_id":self.connection,"data":buf}));
         }
     }
     fn clear_selection(&mut self) {
@@ -1156,7 +1282,7 @@ impl View {
         self.initial_selection = self.selection;
     }
 
-    fn paste_terminal(&mut self, cx: &Context<Self>) {
+    fn paste_terminal(&mut self, w: &mut Window, cx: &Context<Self>) {
         if !self.manual() {
             return;
         }
@@ -1167,11 +1293,20 @@ impl View {
                 .precomposedStringWithCanonicalMapping()
                 .to_string();
             let text = text.replace("\r\n", "\r").replace('\n', "\r");
-            if self.parser.screen().bracketed_paste() {
-                self.input(&format!("\x1b[200~{text}\x1b[201~"));
+            if text.contains('\r') || text.chars().any(|c| c.is_control() && c != '\t') {
+                self.confirm_origin = w.focused(cx);
+                self.confirm = Some(Confirm::Paste(self.selected.clone(), self.connection.clone(), text));
+                w.focus(&self.confirm_buttons[0]);
             } else {
-                self.input(&text);
+                self.send_paste(&text);
             }
+        }
+    }
+    fn send_paste(&mut self, text: &str) {
+        if self.parser.screen().bracketed_paste() {
+            self.input(&format!("\x1b[200~{text}\x1b[201~"));
+        } else {
+            self.input(text);
         }
     }
 
@@ -1185,7 +1320,11 @@ impl View {
         if self.confirm.is_some() {
             return false;
         }
-        if self.dialog == Dialog::Profiles {
+        if self.dialog == Dialog::None && let Some(field) = self.extra_focused(w,cx).or(self.search.input.as_ref())
+            && field.focus_handle(cx).is_focused(w) {
+            return field.read(cx).can_edit(command);
+        }
+        if matches!(self.dialog, Dialog::Profiles | Dialog::Sudo | Dialog::File | Dialog::Handoff | Dialog::Bench) || self.access_panel_open() {
             return self
                 .fields
                 .iter()
@@ -1220,7 +1359,10 @@ impl View {
             return;
         }
         match self.dialog {
-            Dialog::Profiles => w.dispatch_action(command.action(), cx),
+            Dialog::None if self.extra_focused(w,cx).is_some() || self.search.input.as_ref().is_some_and(|f| f.focus_handle(cx).is_focused(w)) =>
+                w.dispatch_action(command.action(), cx),
+            Dialog::Mcp if self.access_panel_open() => w.dispatch_action(command.action(), cx),
+            Dialog::Bench | Dialog::Handoff | Dialog::File | Dialog::Sudo | Dialog::Profiles => w.dispatch_action(command.action(), cx),
             Dialog::Mcp => self.config_area.update(cx, |area, cx| {
                 if command == Copy {
                     area.copy(cx);
@@ -1238,11 +1380,11 @@ impl View {
             },
             Dialog::None => match command {
                 Copy => self.copy_terminal(false, cx),
-                Paste => self.paste_terminal(cx),
+                Paste => self.paste_terminal(w, cx),
                 SelectAll => self.select_all_terminal(),
                 _ => {}
             },
-            Dialog::Skins => {}
+            Dialog::Assist | Dialog::Skins => {}
         }
         cx.notify();
     }
@@ -1411,11 +1553,15 @@ impl View {
             }
         }
         match id {
-            "files"|"refresh-dir"|"up-dir"|"upload-file"=>self.file_click(id,cx),
-            n if n.starts_with("entry-")=>self.file_click(n,cx),
+            n if n.starts_with("wb-") => self.work_action(n,w,cx)?,
+            n if n.starts_with("as-") => self.assist_action(n,cx)?,
+            n if n=="files" || n.starts_with("fs-") || n=="dismiss" && self.dialog==Dialog::File => self.file_click(n,w,cx)?,
+
             #[cfg(windows)]
-            "quit" => cx.quit(),
+            "quit" => self.request_quit(w,cx),
             "profiles" | "add" => self.open_profiles(cx),
+            "dismiss" | "sudo-cancel" if self.dialog == Dialog::Sudo => self.answer_sudo(true, cx),
+            "sudo-send" => self.answer_sudo(false, cx),
             "dismiss" => self.close_dialog(),
             "new" => self.fill(Value::Null, Value::Null, cx),
             "choose" => {
@@ -1425,6 +1571,23 @@ impl View {
                     self.open_profile_menu();
                 }
                 w.focus(&self.chooser_focus);
+            }
+            "pick-key" => {
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: true, directories: false, multiple: false, prompt: Some("选择 SSH 私钥".into()),
+                });
+                let field = self.fields[5].clone();
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picker.await
+                        && let Some(path) = paths.first()
+                    {
+                        let _ = this.update(cx, |v, cx| {
+                            if v.fields.get(5) == Some(&field) {
+                                field.update(cx, |f, cx| f.load_value(path.display().to_string(), true, cx));
+                            }
+                        });
+                    }
+                }).detach();
             }
             "remember" => self.remember = !self.remember,
             "save-toggle" => self.save = !self.save,
@@ -1438,23 +1601,33 @@ impl View {
             }
             "cancel" => self.confirm = None,
             "confirm" => match self.confirm.take() {
+                Some(Confirm::Paste(id, connection, text)) => {
+                    if id == self.selected && connection == self.connection && self.manual() {
+                        self.send_paste(&text);
+                    } else {
+                        self.note = "连接或控制权已变化，已取消粘贴".into();
+                    }
+                }
                 Some(Confirm::Delete(id, _)) => {
                     store::delete(&self.dir, &id)?;
                     self.open_profiles(cx);
                     self.note = "已删除连接配置。".into();
                 }
-                Some(Confirm::Close(id, _)) => {
+                Some(Confirm::Quit(snapshot))=>{
+                    if snapshot==self.quit_snapshot(cx){self.persist_layout();cx.quit();}
+                    else{self.request_quit(w,cx);self.note="任务已变化，请重新核对".into();}
+                }
+                Some(Confirm::Close(id, _,connection,risk)) => {
                     self.busy = true;
-                    self.queue("close-session", json!({"session_id":id}));
+                    self.queue("close-session", json!({"session_id":id,"connection_id":connection,"risk":risk}));
                 }
                 None => {}
             },
-            "mcp" => {
-                self.dialog = Dialog::Mcp;
-                self.desktop = self.endpoint.action("desktop-info", &json!({}))?;
-                self.refresh_config(cx);
-                self.chooser = false;
-            }
+            "mcp" => self.open_access(cx)?,
+            key if key.starts_with("agent-") => self.access_click(key,w,cx)?,
+            "hosts" => { self.hosts_open = !self.hosts_open; self.files.open=false;
+                if self.hosts_open { self.refresh_hosts()?; } self.last_fit=None; }
+            n if n.starts_with("host-") => self.host_click(n,w,cx)?,
             "client" => {
                 if self.chooser {
                     self.pi = self.highlighted_pi;
@@ -1472,20 +1645,20 @@ impl View {
                 self.chooser = false;
             }
             "copy-config" => {
+                ensure!(self.access_config_ready(), "请先创建并选择 Agent");
                 cx.write_to_clipboard(ClipboardItem::new_string(self.config_text()));
                 self.copied_config = true;
             }
             "skins" => self.dialog = Dialog::Skins,
-            "takeover" | "release" => {
+            "release" => {
+                ensure!(self.state["can_release"]==true,"请先回到空闲提示符");
+                self.assist.handoff_connection=self.connection.clone();
+                self.dialog=Dialog::Handoff;
+                self.fields=vec![cx.new(|cx|TextInput::new("search",String::new(),"如：已手动重启服务，请只检查状态",cx))];
+            }
+            "takeover" => {
                 self.busy = true;
-                self.queue(
-                    if id == "release" {
-                        "release"
-                    } else {
-                        "takeover"
-                    },
-                    json!({"session_id":self.selected,"skin":self.theme.palette()["id"]}),
-                );
+                self.queue("takeover",json!({"session_id":self.selected,"connection_id":self.connection,"skin":self.theme.palette()["id"]}));
             }
             "history" => {
                 self.history = !self.history;
@@ -1494,8 +1667,15 @@ impl View {
             "full" => {
                 self.fullscreen.toggle(w);
             }
+            "find" => self.open_search(w, cx),
+            "find-close" => self.close_search(w),
+            "find-next" | "find-prev" => {
+                self.search_step(id == "find-prev");
+                self.open_search(w, cx);
+            }
             "copy" => self.copy_terminal(true, cx),
             "clear" => {
+                self.assist.reset();
                 self.parser.clear_view();
                 self.clear_selection();
             }
@@ -1531,6 +1711,9 @@ impl View {
                         self.commit_profile(cx);
                         w.focus(&self.chooser_focus);
                     }
+                    "select" if key==self.selected && self.state["waiting_for_password"]!=true => {
+                        self.assist_action("as-show",cx)?;
+                    }
                     "select" => self.select(key),
                     "close" => {
                         let s = self
@@ -1538,11 +1721,12 @@ impl View {
                             .iter()
                             .find(|s| s["session_id"] == key)
                             .context("会话已关闭")?;
-                        self.confirm = Some(Confirm::Close(key.into(), str_at(s, "name").into()));
+                        self.confirm = Some(Confirm::Close(key.into(), str_at(s, "tab_name").into(),s["connection_id"].clone(),s["risk"].clone()));
                     }
                     "reconnect" => {
                         if !self.busy && self.reconnecting.insert(key.into()) {
-                            self.queue("reconnect", json!({"session_id":key}));
+                            let conn=self.sessions.iter().find(|s|s["session_id"]==key).map(|s|&s["connection_id"]);
+                            self.queue("reconnect",json!({"session_id":key,"connection_id":conn}));
                         }
                     }
                     _ => {}
@@ -1563,9 +1747,12 @@ impl View {
             } else {
                 origin
             };
-            w.focus(&self.modal_dismiss);
+            if matches!(self.dialog,Dialog::File | Dialog::Handoff | Dialog::Bench) && !self.fields.is_empty() {
+                w.focus(&self.fields[0].focus_handle(cx));
+            } else { w.focus(&self.modal_dismiss); }
         } else if before != Dialog::None && self.dialog == Dialog::None {
             self.restore_origin(false, w);
+            if id=="wb-insert"||id.starts_with("wb-fill/"){self.focus_terminal();w.focus(&self.focus);}
         } else if matches!(
             id,
             "takeover" | "release" | "ctrlc" | "escape" | "tab" | "clear" | "full"
@@ -1679,13 +1866,22 @@ impl View {
         let hint = match id.as_str() {
             "skins" => Some("切换界面与终端皮肤"),
             "quit" => Some("退出垒桥终端并关闭后台及所有 SSH 连接"),
-            "takeover" => Some("接管会中断正在运行的 Agent 命令"),
-            "release" => Some("请先退出 vim、top 等全屏程序，再交还 Agent"),
+            "takeover" => Some("暂停后续派发，保留前台任务。需要中断时按 Ctrl C"),
+            "release" => Some("回到空闲提示符后可附言交还"),
             "add" => Some("连接另一台主机"),
+            "find" => Some(if cfg!(target_os = "macos") { "查找终端输出 ⌘F" } else { "查找终端输出 Ctrl+Shift+F" }),
+            "find-next" => Some("下一处 Enter"),
+            "find-prev" => Some("上一处 Shift+Enter"),
+            "find-close" => Some("关闭查找 Esc"),
             "copy" => Some("复制选中的文本；未选中时复制可见终端内容"),
             "clear" => Some("只清空本页显示，不清除远端内容"),
             "full" => Some("切换全屏"),
             "ctrlc" => Some("发送 Ctrl-C 中断"),
+            "hosts" => Some(if self.hosts_open {"收起主机列表"}else{"主机列表"}),
+            "fs-up" => Some("上一级目录"),
+            "fs-star" => Some("收藏或取消收藏此目录"),
+            "fs-refresh" => Some("刷新目录"),
+            "files" => Some(if self.files.open { "收起远端文件" } else { "远端文件" }),
             "history" => Some(if self.history {
                 "折叠执行记录"
             } else {
@@ -1756,6 +1952,19 @@ impl View {
             .iter()
             .any(|f| f.read(cx).composing() && f.read(cx).focus_handle(cx).is_focused(w))
         {
+            return;
+        }
+        if self.work_key(k,w){cx.stop_propagation();cx.notify();return;}
+        if self.file_key(e, w, cx) { cx.stop_propagation(); cx.notify(); return; }
+        if self.dialog==Dialog::Handoff && key=="enter" && self.fields[0].focus_handle(cx).is_focused(w) {
+            if let Err(e)=self.act("as-submit",w,cx){self.note=e.to_string();}
+            cx.stop_propagation();cx.notify();return;
+        }
+        if self.dialog == Dialog::Sudo && (key == "escape"
+            || key == "enter" && self.fields[0].focus_handle(cx).is_focused(w)) {
+            self.answer_sudo(key == "escape", cx);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         if self.confirm.is_some() || self.dialog != Dialog::None {
@@ -1833,6 +2042,13 @@ impl View {
             } else {
                 return;
             }
+        } else if key == "f" && (k.modifiers.platform || k.modifiers.control && k.modifiers.shift) {
+            self.open_search(w, cx);
+        } else if self.search.input.is_some() && key == "escape" {
+            self.close_search(w);
+        } else if let Some(field) = &self.search.input && field.focus_handle(cx).is_focused(w) {
+            if key != "enter" || field.read(cx).composing() { return; }
+            self.search_step(k.modifiers.shift);
         } else if key == "escape"
             && k.modifiers == Modifiers::default()
             && self.composition.text.is_empty()
@@ -1885,7 +2101,7 @@ impl View {
         } else if ((k.modifiers.platform || k.modifiers.control && k.modifiers.shift) && key == "v")
             || (windows_insert && k.modifiers == Modifiers::shift())
         {
-            self.paste_terminal(cx);
+            self.paste_terminal(w, cx);
         } else if k.modifiers.shift && matches!(key, "pageup" | "pagedown") {
             let page = usize::from(self.parser.screen().size().0.saturating_sub(1));
             let offset = self.parser.screen().scrollback();
@@ -2006,11 +2222,11 @@ impl View {
                 if manual {
                     "你正在操作"
                 } else {
-                    "Agent 操作"
-                },
+                    self.state["agent_name"].as_str().unwrap_or("Agent 操作")
+                }.to_owned(),
                 if manual { "amber" } else { "muted" },
                 11.,
-            ));
+            ).truncate().max_w(px(146.)));
         }
         let button = |id, label, kind, enabled| {
             self.btn(id, label, kind, enabled, cx)
@@ -2020,7 +2236,7 @@ impl View {
             .child(button("mcp", "MCP 设置", "", true))
             .child(button("profiles", "连接配置", "", !self.busy))
             .child(if human_owner {
-                button("release", "交还 Agent", "release", self.manual())
+                button("release", "交还 Agent", "release", self.manual() && self.state["can_release"]==true)
             } else {
                 button(
                     "takeover",
@@ -2043,6 +2259,7 @@ impl View {
         for s in &self.sessions {
             let id = str_at(s, "session_id");
             let active = id == self.selected;
+            let target=id.to_string();
             let reconnecting = self.reconnecting.contains(id);
             list = list.child(
                 div()
@@ -2065,6 +2282,9 @@ impl View {
                             .when(active, |d| d.bg(rgb(t.color("hover"))))
                             .child(
                                 self.btn(format!("select/{id}"), "", "bare", true, cx)
+                                    .on_drag(workbench::TabDrag(id.to_string(),str_at(s,"tab_name").to_owned()),|d,_,_,cx|cx.new(|_|d.clone()))
+                                    .drag_over::<workbench::TabDrag>(move|style,_,_,_|style.bg(rgb(t.color("hover"))))
+                                    .on_drop(cx.listener(move|v,d:&workbench::TabDrag,_,cx|v.move_tab(d,&target,cx)))
                                     .gap(px(8.))
                                     .min_w_0()
                                     .flex_shrink()
@@ -2083,7 +2303,7 @@ impl View {
                                         ))
                                     })
                                     .child(
-                                        self.label(str_at(s, "name").to_owned(), "text", 11.)
+                                        self.label(format!("{}{}",if s["pinned"]==true{"★ "}else{""},str_at(s,"tab_name")), "text", 11.)
                                             .min_w_0()
                                             .truncate(),
                                     )
@@ -2094,7 +2314,7 @@ impl View {
                                             } else {
                                                 state_label(s)
                                             },
-                                            if s["state"] == "manual" {
+                                            if s["state"] == "manual" || s["waiting_for_password"] == true {
                                                 "amber"
                                             } else if matches!(str_at(s, "state"), "ready" | "busy")
                                             {
@@ -2203,6 +2423,7 @@ impl View {
                 ),
         );
         if self.history {
+            aside = aside.child(self.split_grip(false,cx));
             let text_width = px(width - 24.);
             if self
                 .history_previews
@@ -2275,6 +2496,8 @@ impl View {
             for (j, (full, preview)) in self.jobs.iter().zip(previews) {
                 let code = j["exit_code"].as_i64();
                 let status = match str_at(j, "status") {
+                    "cancelled" => "已取消".into(),
+                    "queued" => "等待空闲".into(),
                     "running" => "● 执行中".into(),
                     "disconnected" => "连接中断".into(),
                     _ => format!("EXIT {}", code.unwrap_or(-1)),
@@ -2289,7 +2512,7 @@ impl View {
                             .to_string()
                     })
                     .unwrap_or_else(|| "—".into());
-                let stamp: SharedString = stamp.into();
+                let stamp: SharedString = format!("{}  ·  {}", stamp, str_at(j,"agent_name")).into();
                 let status: SharedString = status.into();
                 jobs = jobs.child(
                     div()
@@ -2333,14 +2556,23 @@ impl View {
                                     str_at(j, "id")
                                 )))
                                 .when(self.workspace_interactive(), |item| {
-                                    item.tooltip(hover_tip(str_at(j, "command").to_owned(), t))
+                                    let id=str_at(j,"id").to_owned();
+                                    item.tooltip(hover_tip(str_at(j, "command").to_owned(), t)).cursor_pointer()
+                                       .on_click(cx.listener(move |v,_,_,cx|{
+                                           if !v.history_text.can_copy(){v.jump_to(&id);cx.notify();}
+                                       }))
                                 }),
-                        ),
+                        )
+                        .when_some(j["guidance"]["action"].as_str(), |d,hint|
+                            d.child(self.label(hint.to_owned(),"amber",10.).mt(px(5.))))
+                        .child(div().flex().gap(px(6.)).mt(px(5.))
+                            .child(self.btn(format!("as-jump/{}",str_at(j,"id")),"定位输出","bare",true,cx).h(px(20.)).px(px(3.)))
+                            .child(self.btn(format!("as-copy/{}",str_at(j,"id")),if code.is_some_and(|c|c!=0){"复制报错"}else{"复制结果"},"bare",true,cx).h(px(20.)).px(px(3.)))),
                 );
             }
             aside = aside.child(
                 div()
-                    .w(px(width))
+                    .w(px(width - 4.))
                     .h_full()
                     .px(px(12.))
                     .flex()
@@ -2352,6 +2584,8 @@ impl View {
                                 div()
                                     .font(heading_font(FontWeight::MEDIUM))
                                     .child("Agent 执行记录"),
+                            )
+                            .child(self.btn("wb-history","检索","bare",true,cx).px(px(4.))
                             )
                             .child(
                                 self.label(self.jobs.len().to_string(), "muted", 10.)
@@ -2369,7 +2603,7 @@ impl View {
         aside
     }
     fn grid_position(&self, position: Point<Pixels>) -> (f32, f32) {
-        let x = (f32::from(position.x) - 12.) / self.cell_width;
+        let x = (f32::from(position.x) - self.work.origin - 12.) / self.cell_width;
         let y = (f32::from(position.y) - if self.fullscreen.active() { 41. } else { 119. })
             / self.row_height;
         (x, y)
@@ -2399,6 +2633,13 @@ impl View {
             return;
         };
         if !self.link_at(position).is_some_and(|up| pressed.same(&up)) {
+            return;
+        }
+        if let display::LinkTarget::Path(path,line)=&pressed.target {
+            let cwd=self.cwd_at(pressed.row);
+            if self.fullscreen.active(){self.fullscreen.toggle(w);}
+            if let Err(e)=self.reveal_remote_path(path,&cwd,*line,cx){self.note=e.to_string();}
+            cx.notify();
             return;
         }
         let Some(url) = pressed.target.url().map(str::to_owned) else {
@@ -2465,7 +2706,7 @@ impl View {
         let (x, y) = if encoding == Encoding::SgrPixels {
             let width = self.cell_width * f32::from(self.geometry.0);
             let height = self.row_height * f32::from(self.geometry.1);
-            let x = f32::from(position.x) - 12.;
+            let x = f32::from(position.x) - self.work.origin - 12.;
             let y = f32::from(position.y) - if self.fullscreen.active() { 41. } else { 119. };
             (
                 x.clamp(0., width - 1.) as u32,
@@ -2667,8 +2908,8 @@ impl View {
             .pt(px(9.))
             .pl(px(12.))
             .pr(px(8.))
-            .font_family(mono())
-            .text_size(px(13.))
+            .font_family(self.work.layout.family.clone())
+            .text_size(px(self.work.layout.size))
             .line_height(px(self.row_height))
             .on_mouse_down(
                 MouseButton::Left,
@@ -2846,7 +3087,8 @@ impl View {
         });
         self.animate_cursor = cursor.is_some() && focused && frame.blink;
         let lit = !self.animate_cursor || self.blink;
-        let shape = frame.shape;
+        let shape = match self.work.layout.cursor{1=>vt100::CursorShape::Block,2=>vt100::CursorShape::Underline,3=>vt100::CursorShape::Bar,_=>frame.shape};
+        let face=cx.text_system().resolve_font(&font(self.work.layout.family.clone()));
         let block = cursor
             .filter(|_| focused && shape == vt100::CursorShape::Block)
             .map(|(r, c)| (r, c, lit));
@@ -2860,7 +3102,7 @@ impl View {
                         .bg(rgb(screen.frame_palette().background()))
                         .whitespace_nowrap()
                         .child(display::line(
-                            screen.frame_row(r),
+                            screen.frame_row(r),face,self.work.layout.size,
                             screen.frame_palette(),
                             r,
                             t,
@@ -2918,6 +3160,9 @@ impl View {
         let left = px(12. + self.cell_width * f32::from(c.min(self.geometry.0 - 1)));
         let top = px(9. + self.row_height * f32::from(r));
         if self.manual() && self.dialog == Dialog::None && self.confirm.is_none() {
+            if let Some(suffix)=self.ghost() && focused{
+                body=body.child(div().absolute().left(left).top(top).right(px(8.)).h(px(self.row_height)).overflow_hidden().whitespace_nowrap().text_color(rgb(t.color("muted"))).opacity(0.74).child(suffix.to_owned()));
+            }
             let view = cx.entity();
             let focus = self.focus.clone();
             body = body.child(
@@ -3126,8 +3371,15 @@ impl View {
     fn footer(&self, cx: &Context<Self>) -> Div {
         let t = self.theme;
         let manual = self.manual();
-        let hint = if manual {
-            "可直接输入 · 交还前请退出全屏程序"
+        let hint = if self.state["waiting_for"]=="verification" {
+            if manual {"仅在此输入验证信息 · 本条后续输出会隐藏"}else{"等待本机验证 · 接管后输入"}
+        } else if self.state["waiting_for"]=="confirmation" {
+            if manual {"等待回答 · 在终端输入或按 Ctrl C"}else{"等待确认 · 点击接管后回答"}
+        } else if self.state["waiting_for_password"]==true {"等待本机输入密码"}
+            else if manual && self.state["can_release"]!=true {"人工操作 · 回到空闲提示符后可交还"}
+            else if self.state["paused"]==true {"已暂停派发 · 前台任务保留"}
+            else if manual {
+            "可直接输入 · 交还时可附言"
         } else {
             match str_at(&self.state, "state") {
                 "disconnected" => "SSH 已断开 · 点击标签 ↻ 重连",
@@ -3148,6 +3400,13 @@ impl View {
             }))))
             .child(self.label(hint, "muted", 10.).min_w_0().truncate());
         let mut actions = div().flex().items_center().flex_none().gap(px(5.));
+        if self.connection.is_string() && self.state["state"]!="disconnected" {
+            let n=self.state["queue_depth"].as_u64().unwrap_or(0);
+            let task=items(&self.state["agent_files"]).iter().find(|v|matches!(str_at(v,"status"),"queued"|"running"));
+            let label=if let Some(task)=task{assist::progress(task)}else if n>0{format!("队列 {n}")}else{"任务".to_owned()};
+            actions=actions.child(self.btn("as-show",label,"bare",true,cx).h(px(19.)).px(px(4.)))
+                .child(self.btn("as-pause",if self.state["paused"]==true{"继续派发"}else{"暂停派发"},"",!manual,cx).h(px(19.)).px(px(5.)));
+        }
         for (id, key) in [("ctrlc", "Ctrl C"), ("escape", "Esc"), ("tab", "Tab")] {
             actions = actions.child(
                 self.btn(id, key, "", manual, cx)
@@ -3187,7 +3446,7 @@ impl View {
         self.row_height = TerminalFit::cell(fit.line_height, geometry.1) as f32;
         if geometry != self.geometry {
             self.geometry = geometry;
-            self.parser.set_size(geometry.1, geometry.0);
+            self.resize_marked(geometry.1,geometry.0);
             self.clear_selection();
             self.scrollbar.drag = None;
         }
@@ -3407,7 +3666,13 @@ impl View {
             .gap(px(10.));
         if let Some(confirm) = confirm {
             let (title, detail, act) = match confirm {
-                Confirm::Close(_, n) => (
+                Confirm::Paste(_, _, text) => (
+                    format!("粘贴 {} 行到当前终端？", text.split('\r').count()),
+                    "内容包含换行或控制字符，粘贴后可能立即执行命令。",
+                    "确认粘贴",
+                ),
+                Confirm::Quit(_)=>(String::from("退出垒桥终端？"),"退出将断开所有 SSH 连接。最小化可保留会话。","确认退出"),
+                Confirm::Close(_, n,_,_) => (
                     format!("关闭“{n}”？"),
                     "将关闭此 SSH 会话并移除标签，正在运行的前台任务会中断。已保存的连接配置和密码保留。",
                     "关闭会话",
@@ -3418,10 +3683,12 @@ impl View {
                     "删除配置",
                 ),
             };
+            let risks=match confirm{Confirm::Quit(_)=>self.risks(None,cx),Confirm::Close(id,..)=>self.risks(Some(id),cx),_=>vec![]};
             return overlay.child(
-                card.w(px(420.)).gap_0()
+                card.w(px(440.)).gap_0()
                     .child(self.label(title, "text", 19.).flex_none().mt(px(9.)).font(heading_font(FontWeight::MEDIUM)).line_height(px(if cfg!(windows) { 25.33 } else { 26.8 })))
                     .child(self.label(detail, "muted", 12.).flex_none().mt(px(12.)).line_height(px(20.4)))
+                    .when(!risks.is_empty(),|c|c.child(self.label(risks.join("\n"),"amber",12.).mt(px(10.)).flex_none()))
                     .child(
                         div()
                             .flex()
@@ -3435,6 +3702,7 @@ impl View {
                                     .track_focus(&self.confirm_buttons[0])
                                     .focus(|s| s.border_color(rgb(t.color("text")))),
                             )
+                            .when(matches!(confirm,Confirm::Quit(_)|Confirm::Close(..)),|row|row.child(self.btn("wb-min","最小化","",true,cx).h(px(35.))))
                             .child(
                                 self.btn("confirm", act, "danger", true, cx)
                                     .min_w(px(76.))
@@ -3447,8 +3715,13 @@ impl View {
             );
         }
         let title = match self.dialog {
+            Dialog::Bench => "终端工具",
+            Dialog::Assist => "当前标签的任务",
+            Dialog::Handoff => "交还 Agent",
+            Dialog::File => self.file_title(),
+            Dialog::Sudo => "需要 sudo 密码",
             Dialog::Profiles => "连接配置",
-            Dialog::Mcp => "桌面与 MCP",
+            Dialog::Mcp => "MCP 与 Agent 授权",
             Dialog::Skins => "选择皮肤",
             Dialog::None => "",
         };
@@ -3502,6 +3775,7 @@ impl View {
                     );
                 card = card
                     .child(self.field_ui(0, "连接名称", w, cx).flex_none().mt(px(12.)))
+                    .child(self.host_fields(w,cx))
                     .child(self.field_ui(1, "主机", w, cx).flex_none().mt(px(12.)))
                     .child(
                         div().flex_none().mt(px(12.))
@@ -3510,7 +3784,10 @@ impl View {
                             .child(div().w(px(90.)).child(self.field_ui(2, "端口", w, cx)))
                             .child(self.field_ui(3, "账号", w, cx).flex_1()),
                     )
-                    .child(self.field_ui(4, "密码", w, cx).flex_none().mt(px(12.)))
+                    .child(div().mt(px(12.)).flex().flex_none().items_end().gap(px(7.))
+                        .child(self.field_ui(5, "本机私钥（可选）", w, cx).flex_1())
+                        .child(self.modal_btn("pick-key", "选择…", "", !self.busy, cx).h(px(37.)).text_size(px(12.))))
+                    .child(self.field_ui(4, if self.key_path.is_empty() { "密码" } else { "私钥口令" }, w, cx).flex_none().mt(px(12.)))
                     .child(
                         div().flex_none().mt(px(12.)).py(px(5.))
                             .flex()
@@ -3524,7 +3801,7 @@ impl View {
                             ))
                             .child(self.modal_checkbox(
                                 "remember",
-                                "保存密码到本机配置文件",
+                                if self.key_path.is_empty() { "保存密码到本机配置文件" } else { "保存私钥口令到本机" },
                                 self.remember,
                                 self.save && !self.busy,
                                 cx,
@@ -3532,9 +3809,9 @@ impl View {
                     )
                     .child(self.label(
                         if self.reusable_password(cx) {
-                            "密码已保存在本机配置文件。留空沿用，不会回填到页面。"
+                            "凭据已保存在本机配置文件，留空沿用。"
                         } else {
-                            "密码以明文保存在本机配置文件（权限 0600），不会回填到页面。"
+                            "勾选保存后，密码或口令将以明文保存在本机。"
                         },
                         "muted",
                         11.,
@@ -3554,6 +3831,7 @@ impl View {
                         div().flex_none().mt(px(8.))
                             .flex()
                             .gap(px(10.))
+                            .child(self.host_test_button(cx))
                             .child(
                                 self.modal_btn("save", "保存配置", "", self.save && !self.busy, cx)
                                     .text_size(px(14.)).h(px(if cfg!(windows) {39.33} else {42.1}))
@@ -3576,7 +3854,30 @@ impl View {
                             ),
                     );
             }
+            Dialog::Bench => card=card.w(px(640.)).child(self.bench_body(cx)),
+            Dialog::Assist | Dialog::Handoff => card=card.child(self.assist_body(cx)),
+            Dialog::File => return overlay.child(self.file_dialog(card,w,cx)),
+            Dialog::Sudo => {
+                let prompt = &self.state["sudo_prompt"];
+                let target = &self.state["target"];
+                let host = format!("{}  ·  {}  ·  {}:{}", str_at(&self.state, "name"),
+                    str_at(prompt,"user"), str_at(target,"host"), target["port"]);
+                let command = prompt["command"].as_str().map(|cmd|format!("{}  ❯  {cmd}",str_at(prompt, "agent_name"))).unwrap_or_else(||"你在当前终端输入的 sudo 命令".into());
+                card = card
+                    .child(self.label(host, "secondary", 13.).mt(px(14.)).flex_none())
+                    .child(div().id("sudo-command").mt(px(10.)).p(px(10.)).rounded(px(5.))
+                        .max_h(px(122.)).overflow_y_scroll().flex_none()
+                        .bg(rgb(t.color("input-bg")))
+                        .child(self.label(command.to_owned(), "text", 12.).font_family(mono()).line_height(px(18.))))
+                    .child(self.field_ui(0, "密码", w, cx).mt(px(14.)).flex_none())
+                    .child(self.label(if self.note.is_empty() { "仅发送到当前 SSH 终端，垒桥不会保存密码。".to_owned() }
+                        else { self.note.clone() }, if self.note.is_empty() { "muted" } else { "danger" }, 12.).mt(px(10.)).flex_none())
+                    .child(div().flex_none().flex().mt(px(20.)).gap(px(10.))
+                        .child(self.modal_btn("sudo-cancel", "取消", "", !self.sudo_submitted, cx).flex_1().h(px(38.)))
+                        .child(self.modal_btn("sudo-send", if self.sudo_submitted { "正在发送…" } else { "确认" }, "primary", !self.sudo_submitted, cx).flex_1().h(px(38.))));
+            }
             Dialog::Mcp => {
+                if self.access_panel_open() { return overlay.child(card.child(self.access_panel(w,cx))); }
                 let client_height = px(if cfg!(target_os = "macos") { 22. } else { 28. });
                 let para = |text: String| {
                     self.label(text, "muted", 12.)
@@ -3640,18 +3941,15 @@ impl View {
                 #[cfg(target_os = "macos")]
                 let directory = wrap_directory(&directory, (w.viewport_size().width * 0.9).min(px(490.)) - px(62.), w);
                 card = card
-                    .child(para(if cfg!(windows) {
-                        "点击窗口右上角的 × 会最小化。点击工具栏最右侧的「退出」会断开所有 SSH 连接并关闭后台。"
-                    } else {
-                        "关闭桌面窗口默认最小化；从“垒桥终端”菜单选择“退出垒桥终端与后台”会断开 SSH 并停止后台。"
-                    }.into()))
+                    .child(self.access_bar(cx))
+                    .child(self.assist_settings(cx))
                     .child(para(directory))
                     .child(div().mt(px(12.)).mb(px(12.)).flex_none().flex().items_center().gap(px(10.))
                         .text_size(px(12.)).text_color(rgb(t.color("secondary"))).child("客户端").child(client))
                     .child(self.config_area.clone())
-                    .child(self.modal_btn("copy-config", "复制配置", "", true, cx).mt(px(13.)).h(px(if cfg!(windows) { 31.33 } else { 34. })).text_size(px(14.)))
+                    .child(self.modal_btn("copy-config", "复制配置", "", self.access_config_ready(), cx).mt(px(13.)).h(px(if cfg!(windows) { 31.33 } else { 34. })).text_size(px(14.)))
                     .child(para(if self.copied_config { "已复制。合并配置后请重启 MCP 客户端。" } else {
-                        "将 baoleiji-pty 条目合并到客户端配置，保留其他服务，然后重启客户端。"
+                        "重新加载 HTTP 配置。执行时请保持终端窗口打开，可最小化。"
                     }.into()).mb(px(12.)));
             }
             Dialog::Skins => {
@@ -3883,28 +4181,32 @@ impl Render for View {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "macos")]
         self.disabled_colors.update_display(w);
+        self.sync_sudo(w, cx);
         self.sync_validation(w, cx);
         self.fullscreen.sync(w);
-        let font_id = cx.text_system().resolve_font(&font(mono()));
-        let advance = cx.text_system().advance(font_id, px(13.), 'W')
+        let font_id = cx.text_system().resolve_font(&font(self.work.layout.family.clone()));
+        let advance = cx.text_system().advance(font_id, px(self.work.layout.size), 'W')
             .map_or(self.cell_width, |advance| f32::from(advance.width).max(1.));
         let scale = w.scale_factor();
-        let measured = f32::from(cx.text_system().ascent(font_id, px(13.)))
+        let measured = f32::from(cx.text_system().ascent(font_id, px(self.work.layout.size)))
             .abs()
             .round()
-            + f32::from(cx.text_system().descent(font_id, px(13.)))
+            + f32::from(cx.text_system().descent(font_id, px(self.work.layout.size)))
                 .abs()
                 .round();
-        let line_height = ((measured * scale).ceil() * 1.3).floor().max(scale) / scale;
+        let line_height = ((measured * scale).ceil() * self.work.layout.line).floor().max(scale) / scale;
         let size = w.viewport_size();
         let width = f32::from(size.width);
         let height = f32::from(size.height);
         if self.history && self.history_text.scroll_drag() {
             w.request_animation_frame();
         }
-        let sidebar = if width <= 760. { 230. } else { 280. };
+        let sidebar = self.right_width.min((width * 0.37).max(192.));
         // 12px left padding, 8px right padding and xterm's 14px scrollbar.
-        let file_width = if self.files.open { (width * 0.23).clamp(155., 238.) } else {24.};
+        let file_width = 36. + if self.files.open || self.hosts_open {
+            self.left_width.min((width - 278. - if self.history { sidebar } else { 0. }).max(260.))
+        } else { 0. };
+        self.work.origin=if self.fullscreen.active(){0.}else{file_width};
         let avail_width = width
             - 34.
             - if self.fullscreen.active() {
@@ -3971,7 +4273,13 @@ impl Render for View {
                     cx.notify();
                 }
             }))
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, w, cx| {
+                if let Some(left) = v.resizing {
+                    if e.pressed_button != Some(MouseButton::Left) {v.resizing=None;}
+                    else if left { v.left_width=(f32::from(e.position.x)-36.).clamp(260.,680.); }
+                    else { v.right_width=(f32::from(w.viewport_size().width-e.position.x)-24.).clamp(192.,680.); }
+                    cx.notify();
+                }
                 if v.history_text.dragging {
                     if e.pressed_button == Some(MouseButton::Left) {
                         v.history_text.drag(e.position)
@@ -3981,6 +4289,7 @@ impl Render for View {
                     cx.notify();
                 }
             }))
+            .on_action(cx.listener(|v,_:&crate::QuitBridge,w,cx|{v.request_quit(w,cx);cx.stop_propagation();}))
             .on_action(cx.listener(Self::open_clipboard))
             .on_key_down(cx.listener(Self::key));
         let mut workspace = div()
@@ -3999,7 +4308,11 @@ impl Render for View {
         let (account, route) = if target.is_object() {
             (
                 format!("SSH · {}", str_at(target, "user")),
-                format!("{}:{}", str_at(target, "host"), target["port"]),
+                if str_at(target, "host").contains(':') {
+                    format!("[{}]:{}", str_at(target, "host"), target["port"])
+                } else {
+                    format!("{}:{}", str_at(target, "host"), target["port"])
+                },
             )
         } else {
             ("SSH".into(), "尚未连接".into())
@@ -4038,7 +4351,18 @@ impl Render for View {
                 .items_center()
                 .flex_none()
                 .gap(px(if narrow { 0. } else { 4. }));
-        for (id, label) in [("copy", "复制"), ("clear", "清屏"), ("full", "⛶")] {
+        let mut title = title;
+        let buttons = if let Some(field) = &self.search.input {
+            title = div().flex_1().min_w_0().max_w(px(420.)).rounded(px(4.))
+                .bg(rgb(t.color("input-bg"))).border_1().border_color(rgb(t.color("border-strong"))).child(field.clone());
+            actions = actions.child(self.label(format!("{}/{}", self.search.position, self.search.count), "muted", 11.));
+            [("find-prev", "↑"), ("find-next", "↓"), ("copy", "复制"), ("find-close", "×")]
+        } else {
+            if self.sorted_selection().is_some(){actions=actions.child(self.btn("wb-share","交给 Agent","bare",true,cx).px(px(5.)).h(px(22.)));}
+            actions=actions.child(self.btn("wb-recipes","工具","bare",true,cx).px(px(6.)).h(px(22.)));
+            [("find", "查找"), ("copy", "复制"), ("clear", "清屏"), ("full", "⛶")]
+        };
+        for (id, label) in buttons {
             actions = actions.child(
                 self.btn(id, label, "bare", true, cx)
                     .px(px(7.))
@@ -4074,7 +4398,7 @@ impl Render for View {
             );
         }
         let mut panes = div().flex().min_h_0().flex_1();
-        if !self.fullscreen.active() {panes=panes.child(self.files_pane(file_width,cx));}
+        if !self.fullscreen.active() {panes=panes.child(self.left_pane(file_width,cx));}
         panes=panes.child(workspace);
         if !self.fullscreen.active() {
             panes = panes.child(self.sidebar(sidebar, w, cx));

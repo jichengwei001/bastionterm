@@ -6,8 +6,11 @@
   <title>垒桥终端 · BastionTerm</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/vendor/xterm.css"><link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/hosts.css"><link rel="stylesheet" href="/files.css">
+  <script src="/files.js" defer></script>
   <script src="/skins.js"></script>
-  <script src="/vendor/xterm.js" defer></script><script src="/vendor/fit.js" defer></script><script src="/app.js" defer></script>
+  <script src="/vendor/xterm.js" defer></script><script src="/vendor/fit.js" defer></script><script src="/app.js" defer></script><script src="/reuse.js" defer></script><script src="/workspace.js" defer></script>
+  <script src="/hosts.js" defer></script>
 </head>
 <body data-desktop="__DESKTOP_MODE__">
   <header>
@@ -18,28 +21,104 @@
       <button id="skin-settings" aria-haspopup="dialog" title="切换界面与终端皮肤">皮肤</button>
       <button id="desktop-settings" hidden>MCP 设置</button>
       <button id="connection-settings">连接配置</button>
-      <button id="takeover" class="primary" title="接管会中断正在运行的 Agent 命令" disabled>接管终端</button>
+      <button id="takeover" class="primary" title="暂停后续派发，保留前台任务。需要中断时按 Ctrl C" disabled>接管终端</button>
       <button id="release" class="primary" title="请先退出 vim、top 等全屏程序，再交还 Agent" hidden>交还 Agent</button>
     </div>
   </header>
   <main>
-    <section id="files-sidebar" aria-label="远端文件">
-      <button id="files-toggle" aria-controls="files-panel" aria-expanded="false" title="展开文件">▸</button>
+    <section id="files-sidebar" aria-label="主机与文件">
+      <nav id="quick-rail" aria-label="侧栏">
+        <button id="hosts-toggle" aria-controls="hosts-panel" aria-expanded="false" title="主机" aria-label="主机">
+          <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M6.5 6.5h1M6.5 17.5h1"/></svg>
+        </button>
+        <button id="files-toggle" aria-controls="files-panel" aria-expanded="false" title="远端文件" aria-label="远端文件">
+          <svg viewBox="0 0 24 24"><path d="M2.5 18.4V7Q2.5 5 4.3 5H9l2.3 2.4h6.4q1.6 0 1.6 1.8v1.4M2.8 18.5l2.9-6.85q.45-1.05 1.9-1.05H21q1.6 0 .9 1.5L19 18.8q-.4 1.2-1.9 1.2h-13q-1.9 0-1.3-1.5Z"/></svg>
+        </button>
+        <button id="transfers-toggle" aria-controls="transfers-panel" aria-expanded="false" title="传输任务" aria-label="传输任务">
+          <svg viewBox="0 0 24 24"><path d="M7 20V4m-4 4 4-4 4 4m6-4v16m-4-4 4 4 4-4"/></svg>
+          <span id="transfers-badge" hidden></span>
+        </button>
+      </nav>
+      <div id="hosts-panel" hidden></div>
       <div id="files-panel" hidden>
-        <h2>远端文件</h2><div id="files-path">SFTP</div>
-        <div class="files-tools"><button id="files-up">上一级</button><button id="files-refresh">刷新</button><button id="files-upload">上传</button></div>
-        <input type="file" id="files-input" hidden><div id="files-list"></div><div id="files-status" role="status"></div>
-      </div></section>
+        <div class="file-bar files-tools" role="group" aria-label="远端文件">
+          <button id="files-tree" title="目录树" aria-label="目录树" aria-pressed="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="5" rx="1"/><rect x="14" y="10" width="7" height="4" rx="1"/><rect x="14" y="17" width="7" height="4" rx="1"/><path d="M6 8v11h8M6 12h8"/></svg>
+          </button>
+          <button id="files-flat" title="详细列表" aria-label="详细列表" aria-pressed="false">
+            <svg viewBox="0 0 24 24"><path d="M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11"/></svg>
+          </button>
+          <button id="files-terminal" title="定位到终端当前目录" aria-label="定位到终端当前目录">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></svg>
+          </button>
+          <button id="files-bookmarks" title="收藏夹" aria-label="收藏夹">
+            <svg viewBox="0 0 24 24"><path d="M5 21V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16l-7-4z"/></svg>
+          </button>
+          <button id="files-new" title="新建文件或文件夹" aria-label="新建文件或文件夹">
+            <svg viewBox="0 0 24 24"><path d="M12 4v16m-8-8h16"/></svg>
+          </button>
+          <button id="files-upload" title="上传文件" aria-label="上传文件">
+            <svg viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 15v4q0 2 2 2h12q2 0 2-2v-4"/></svg>
+          </button>
+          <button id="files-folder" title="上传文件夹" aria-label="上传文件夹">
+            <svg viewBox="0 0 24 24"><path d="M8 20H4q-2 0-2-2V6q0-2 2-2h5l3 3h8q2 0 2 2v9q0 2-2 2h-4M12 21V11m-4 4 4-4 4 4"/></svg>
+          </button>
+          <button id="files-refresh" title="刷新目录" aria-label="刷新目录">
+            <svg viewBox="0 0 24 24"><path d="M20 4v6h-6M4 20v-6h6m10-4a8 8 0 0 0-15-2m-1 6a8 8 0 0 0 15 2"/></svg>
+          </button>
+        </div>
+        <div class="file-bar file-address">
+          <button id="files-collapse" title="全部折叠" aria-label="全部折叠">
+            <svg viewBox="0 0 24 24"><path d="M6 4l6 6 6-6M6 20l6-6 6 6"/></svg>
+          </button>
+          <button id="files-up" title="上一级" aria-label="上一级">↑</button>
+          <div id="files-path" aria-label="路径导航"></div>
+          <input id="files-address" placeholder="输入路径，回车跳转" spellcheck="false" aria-label="远端路径" hidden>
+          <button id="files-edit-path" title="编辑路径" aria-label="编辑路径">
+            <svg viewBox="0 0 24 24"><path d="m3 21 1-5L17 3a2.8 2.8 0 0 1 4 4L8 20zM15 5l4 4"/></svg>
+          </button>
+          <button id="files-favorite" title="收藏此目录" aria-label="收藏此目录">☆</button>
+        </div>
+        <div id="files-list" aria-label="远端目录" tabindex="0"></div>
+        <button id="files-more" hidden>加载更多</button>
+        <div class="file-bar">
+          <input id="files-filter" type="search" placeholder="筛选当前目录" aria-label="筛选文件名">
+          <button id="files-search">递归查找</button>
+        </div>
+        <input type="file" id="files-input" multiple hidden>
+        <input type="file" id="folder-input" webkitdirectory multiple hidden>
+        <div class="file-bar file-selection">
+          <input type="checkbox" id="files-all" aria-label="全选当前列表">
+          <span id="files-count"></span>
+          <button id="files-download">下载</button>
+          <button id="files-delete">删除</button>
+        </div>
+        <div id="files-status" role="status"></div>
+        <small id="files-handoff" hidden>请先回到空闲的 shell 提示符</small>
+      </div>
+      <div id="transfers-panel" hidden>
+        <div class="file-bar"><h2>传输任务</h2><button id="transfers-clear">清除已结束</button></div>
+        <div id="transfers-list"></div>
+      </div>
+      <div id="left-grip" class="pane-grip" role="separator" aria-orientation="vertical" aria-label="调整左栏宽度" tabindex="0"></div>
+    </section>
     <section class="workspace">
       <nav class="session-strip" aria-label="主机会话"><div id="session-tabs" role="tablist" aria-label="已连接的主机"></div><button id="add-session" title="连接另一台主机" aria-label="连接另一台主机">＋</button></nav>
       <div class="terminal-shell" role="tabpanel" id="session-terminal">
-        <div class="terminal-bar"><div class="terminal-title"><span id="terminal-title">SSH</span><span class="route-divider">/</span><span id="route">尚未连接</span></div><div class="terminal-actions"><button id="copy" title="复制选中的文本；未选中时复制可见终端内容">复制</button><button id="clear" title="只清空本页显示，不清除远端内容">清屏</button><button id="fullscreen" title="切换全屏" aria-label="切换全屏">⛶</button></div></div>
+        <div class="terminal-bar"><div class="terminal-title"><span id="terminal-title">SSH</span><span class="route-divider">/</span><span id="route">尚未连接</span></div><div id="search-bar" hidden>
+          <input id="search-output" aria-label="查找终端输出" placeholder="查找终端输出" autocomplete="off" spellcheck="false">
+          <span id="search-count" role="status"></span>
+          <button id="search-prev" title="上一处 Shift+Enter">↑</button>
+          <button id="search-next" title="下一处 Enter">↓</button>
+          <button id="search-close" title="关闭查找 Esc">×</button>
+        </div><div class="terminal-actions"><button id="work-tools" aria-haspopup="dialog">工具</button><button id="find" title="查找终端输出">查找</button><button id="copy" title="复制选中的文本；未选中时复制可见终端内容">复制</button><button id="clear" title="只清空本页显示，不清除远端内容">清屏</button><button id="fullscreen" title="切换全屏" aria-label="切换全屏">⛶</button></div></div>
         <div class="terminal-body"><div id="terminal" aria-label="远端交互终端"></div></div>
-        <div class="terminal-footer"><span class="terminal-hint"><i id="mode-dot"></i><span id="hint">正在读取会话…</span></span><div class="footer-actions"><button id="ctrlc" title="发送 Ctrl-C 中断" disabled>Ctrl C</button><button id="escape" disabled>Esc</button><button id="tab" disabled>Tab</button><span id="geometry">— × —</span></div></div>
+        <div class="terminal-footer"><span class="terminal-hint"><i id="mode-dot"></i><span id="hint">正在读取会话…</span></span><div class="footer-actions"><button id="show-tasks">任务</button><button id="pause-agent">暂停派发</button><button id="ctrlc" title="发送 Ctrl-C 中断" disabled>Ctrl C</button><button id="escape" disabled>Esc</button><button id="tab" disabled>Tab</button><span id="geometry">— × —</span></div></div>
       </div>
       <p id="message" role="status" aria-live="polite"></p>
     </section>
     <aside id="history-sidebar" aria-label="Agent 执行记录">
+      <div id="right-grip" class="pane-grip" role="separator" aria-orientation="vertical" aria-label="调整右栏宽度" tabindex="0"></div>
       <div class="history-rail"><button id="history-toggle" type="button" aria-expanded="false" aria-controls="history-panel" aria-label="展开执行记录" title="展开执行记录">◂</button></div>
       <div id="history-panel" hidden>
         <div class="aside-title"><h2>Agent 执行记录</h2><span id="job-count">0</span></div>
@@ -55,20 +134,68 @@
       <label>连接名称<input name="name" placeholder="例如：测试服务器" maxlength="120"></label>
       <label>主机<input name="host" value="" autocomplete="off" required></label>
       <div class="login-row"><label>端口<input name="port" type="number" min="1" max="65535" value="22" required></label><label>账号<input name="user" value="" autocomplete="username" required></label></div>
-      <label>密码<input name="password" type="password" autocomplete="new-password" placeholder="输入 SSH 密码"></label>
-      <div class="save-options"><label><input name="save_profile" type="checkbox" checked>保存连接配置</label><label><input name="remember_password" type="checkbox" checked>保存密码到本机配置文件</label></div>
+      <label>本机私钥（可选）<input name="key_path" autocomplete="off" placeholder="填写本机路径，留空使用密码登录"></label>
+      <label><span id="auth-label">密码</span><input name="password" type="password" autocomplete="new-password" placeholder="输入 SSH 密码"></label>
+      <div class="save-options"><label><input name="save_profile" type="checkbox" checked>保存连接配置</label><label><input name="remember_password" type="checkbox" checked>保存密码或口令到本机</label></div>
       <p id="password-status">密码以明文保存在本机配置文件（权限 0600），不会回填到页面。</p><p id="profile-session-note"></p>
       <p id="login-error" role="status" aria-live="polite"></p>
       <div class="profile-actions"><button id="save-profile" type="submit" name="intent" value="save">保存配置</button><button id="connect-profile" class="primary" type="submit" name="intent" value="connect">连接远端</button></div>
     </form>
   </dialog>
-<dialog id="desktop-dialog"><div class="dialog-top"><h2>桌面与 MCP</h2><button id="close-desktop" aria-label="关闭">×</button></div><p>关闭桌面窗口默认最小化；从“垒桥终端”菜单选择“退出垒桥终端与后台”会断开 SSH 并停止后台。</p><p id="desktop-data"></p><label>客户端<select id="desktop-client"><option value="mcp_config">通用 MCP</option><option value="pi_config">pi agent</option></select></label><textarea id="desktop-config" readonly aria-label="MCP 配置"></textarea><button id="copy-desktop">复制配置</button><p id="desktop-note">将 baoleiji-pty 条目合并到客户端配置，保留其他服务，然后重启客户端。</p></dialog>
+<dialog id="desktop-dialog"><div class="dialog-top"><h2>桌面与 MCP</h2><button id="close-desktop" aria-label="关闭">×</button></div><p>关闭桌面窗口默认最小化；从“垒桥终端”菜单选择“退出垒桥终端与后台”会断开 SSH 并停止后台。</p><p id="desktop-data"></p><label>客户端<select id="desktop-client"><option value="mcp_config">通用 MCP</option><option value="pi_config">pi agent</option></select></label><textarea id="desktop-config" readonly aria-label="MCP 配置"></textarea><button id="copy-desktop">复制模板</button><p id="desktop-note">网页提供 HTTP 配置模板。请从桌面窗口的「MCP 设置」复制含本机令牌的完整配置。</p></dialog>
 <dialog id="skin-dialog" aria-labelledby="skin-heading"><div class="dialog-top"><h2 id="skin-heading">选择皮肤</h2><button id="close-skin" aria-label="关闭皮肤设置">×</button></div><p>界面与终端一起换色，即选即用。</p><div id="skin-grid" aria-label="可用皮肤"></div><p id="skin-note" role="status">选择会保存在当前浏览器中。</p></dialog>
+<dialog id="sudo-dialog" aria-labelledby="sudo-title">
+  <form id="sudo-form" autocomplete="off">
+    <div class="dialog-top"><h2 id="sudo-title">需要 sudo 密码</h2><button type="button" id="sudo-close" aria-label="取消">×</button></div>
+    <p id="sudo-target"></p>
+    <pre id="sudo-command"></pre>
+    <label>密码<input id="sudo-password" type="password" autocomplete="off" required autofocus placeholder="输入 sudo 密码"></label>
+    <p id="sudo-message" role="status"></p>
+    <div class="confirm-actions"><button type="button" id="sudo-cancel">取消</button><button type="submit" class="primary" id="sudo-send">确认</button></div>
+  </form>
+</dialog>
 <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-detail">
   <form method="dialog">
     <h2 id="confirm-title"></h2><p id="confirm-detail"></p>
     <div class="confirm-actions"><button id="confirm-cancel" value="cancel" autofocus>取消</button><button id="confirm-accept" class="danger" value="confirm">确认</button></div>
   </form>
+</dialog>
+<div id="files-menu" role="menu" hidden></div>
+<dialog id="file-question" aria-labelledby="file-question-title">
+  <form method="dialog">
+    <h2 id="file-question-title"></h2><p id="file-question-detail"></p>
+    <input id="file-answer" required autocomplete="off" aria-label="文件名或目标路径">
+    <label id="batch-choice"><input type="checkbox" id="conflict-batch">对本批次其余同名文件应用此选择</label>
+    <div class="confirm-actions" id="file-question-actions"></div>
+  </form>
+</dialog>
+<dialog id="file-editor" aria-labelledby="editor-title">
+  <div class="dialog-top"><h2 id="editor-title"></h2><button id="editor-close" aria-label="关闭编辑器">×</button></div>
+  <div class="editor-bar">
+    <input id="editor-find" placeholder="查找" aria-label="查找文本"><button id="editor-next">下一处</button>
+    <input id="editor-replacement" placeholder="替换为" aria-label="替换文本"><button id="editor-replace">替换</button><button id="editor-all">全部替换</button>
+  </div>
+  <div id="editor-body">
+    <pre id="editor-highlight" aria-hidden="true"></pre>
+    <textarea id="editor-input" wrap="off" spellcheck="false" aria-label="文件内容" autocapitalize="off" autocomplete="off"></textarea>
+    <pre id="editor-diff" hidden></pre>
+  </div>
+  <div id="editor-status" role="status"></div>
+  <div class="editor-bar">
+    <select id="editor-versions" aria-label="对比版本"></select>
+    <button id="editor-compare">查看差异</button><button id="editor-restore">恢复备份</button>
+    <button id="editor-save" class="primary">备份并保存</button>
+  </div>
+</dialog>
+<dialog id="handoff-dialog"><form id="handoff-form">
+  <div class="dialog-top"><h2>交还 Agent</h2><button type="button" id="cancel-handoff">×</button></div>
+  <p>附言会发给 Agent，可留空。请勿输入密码、验证码或密钥。</p>
+  <input id="handoff-note" placeholder="如：已手动重启服务，请只检查状态" maxlength="240" autocomplete="off">
+  <div class="confirm-actions"><button id="confirm-handoff" class="primary">确认交还 ↵</button></div>
+</form></dialog>
+<dialog id="task-dialog"><div class="dialog-top"><h2>当前标签的任务</h2><button id="close-tasks">×</button></div>
+  <div id="task-body"></div><button id="tab-prefs">标签设置</button> <button id="tab-info">连接详情</button>
+  <div class="save-options"><button id="notify-task"></button><label><input type="checkbox" id="notify-success">成功时也通知</label></div>
 </dialog>
 </body>
 </html>

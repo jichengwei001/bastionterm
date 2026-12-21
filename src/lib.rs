@@ -1,3 +1,6 @@
+pub mod workspace;
+mod agent_files;
+mod agent_access;
 mod files;
 mod background;
 pub mod http;

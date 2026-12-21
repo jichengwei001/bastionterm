@@ -1,5 +1,5 @@
 use crate::theme::Theme;
-use gpui::{div, prelude::*, px, rgb, Div, FontWeight, HighlightStyle, StyledText};
+use gpui::{Div, FontWeight, HighlightStyle, StyledText, div, prelude::*, px, rgb};
 use vt100::{Color, Underline};
 fn color(c: Color, default: u32, palette: &vt100::Palette) -> u32 {
     match c {
@@ -78,7 +78,7 @@ struct Run {
 }
 
 impl Run {
-    fn element(self, width: f32) -> Div {
+    fn element(self, width: f32,font:gpui::FontId,size:f32) -> Div {
         let style = self.style;
         let mut ink = rgb(style.fg);
         if style.dim {
@@ -114,11 +114,8 @@ impl Run {
                 gpui::canvas(
                     |_, _, _| (),
                     move |bounds, _, w, cx| {
-                        let font = cx
-                            .text_system()
-                            .resolve_font(&gpui::font(crate::view::mono()));
                         let text = cx.text_system();
-                        let height = px(13.);
+                        let height = px(size);
                         let baseline =
                             bounds.top() + text.baseline_offset(font, height, bounds.size.height);
                         let top = baseline - text.ascent(font, height);
@@ -198,15 +195,119 @@ fn paint_decoration(
 }
 
 #[derive(Clone)]
+pub enum LinkTarget {
+    Url(std::sync::Arc<vt100::Hyperlink>),
+    Path(String, Option<usize>),
+}
+impl LinkTarget {
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Url(link) => link.url(),
+            _ => None,
+        }
+    }
+    fn same_span(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Url(a), Self::Url(b)) => a.same_span(b),
+            (Self::Path(a, l), Self::Path(b, r)) => a == b && l == r,
+            _ => false,
+        }
+    }
+}
+fn parse_location(token: &str) -> Option<LinkTarget> {
+    let token = token
+        .trim_matches(|c: char| "'\"[](){}<>,;，。".contains(c))
+        .trim_end_matches(':');
+    if token.is_empty()
+        || token.contains("://")
+        || token.starts_with(['-', '$', '~'])
+        || token.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut parts = token.split(':');
+    let path = parts.next()?;
+    let line = parts.next().map(str::parse::<usize>).transpose().ok()?;
+    if let Some(c) = parts.next() {
+        c.parse::<usize>().ok()?;
+    }
+    if parts.next().is_some()
+        || path.is_empty()
+        || path == "/"
+        || (!path.contains('/') && !(line.is_some() && path.contains('.')))
+    {
+        return None;
+    }
+    if !path.chars().any(|c| c.is_alphabetic() || c == '_') {
+        return None;
+    }
+    Some(LinkTarget::Path(path.to_owned(), line.filter(|l| *l > 0)))
+}
+fn path_at(screen: &vt100::Screen, row: usize, col: u16) -> Option<LinkSpan> {
+    let token = |col| {
+        let c = screen.buffer_cell(row, col)?;
+        if c.hyperlink().is_some() || c.invisible() {
+            return None;
+        }
+        let text = c.contents();
+        if c.is_wide_continuation() {
+            return Some(String::new());
+        }
+        (!text.is_empty()
+            && !text
+                .chars()
+                .any(|c| c.is_whitespace() || "'\"<>|()[]{}=,;".contains(c)))
+        .then_some(text)
+    };
+    token(col)?;
+    let mut left = col;
+    while left > 0 && token(left - 1).is_some() {
+        left -= 1;
+    }
+    let mut right = left;
+    let mut text = String::new();
+    while let Some(t) = token(right) {
+        text.push_str(&t);
+        right += 1;
+    }
+    Some(LinkSpan {
+        row,
+        columns: left..right,
+        target: parse_location(&text)?,
+    })
+}
+#[test]
+fn resolve_ssh_output_locations() {
+    assert!(
+        matches!(parse_location("src/文件.rs:23:7:"),Some(LinkTarget::Path(p,Some(23))) if p=="src/文件.rs")
+    );
+    assert!(matches!(
+        parse_location("/etc/hosts"),
+        Some(LinkTarget::Path(_, None))
+    ));
+    for t in [
+        "https://site/x",
+        "user@srv:/tmp",
+        "2026/12",
+        "run",
+        "evil\n/foo",
+    ] {
+        assert!(parse_location(t).is_none());
+    }
+}
+
+#[derive(Clone)]
 pub struct LinkSpan {
     pub row: usize,
     pub columns: std::ops::Range<u16>,
-    pub target: std::sync::Arc<vt100::Hyperlink>,
+    pub target: LinkTarget,
 }
 
 impl LinkSpan {
     pub fn at(screen: &vt100::Screen, row: usize, col: u16) -> Option<Self> {
-        let target = screen.buffer_cell(row, col)?.hyperlink()?;
+        let Some(target) = screen.buffer_cell(row, col)?.hyperlink() else {
+            return path_at(screen, row, col);
+        };
         target.url()?;
         let same = |col| {
             screen
@@ -225,7 +326,7 @@ impl LinkSpan {
         Some(Self {
             row,
             columns: left..right,
-            target: target.clone(),
+            target: LinkTarget::Url(target.clone()),
         })
     }
 
@@ -238,6 +339,7 @@ impl LinkSpan {
 
 pub fn line(
     cells: &[vt100::Cell],
+    font:gpui::FontId,size:f32,
     palette: &vt100::Palette,
     row: u16,
     theme: Theme,
@@ -302,7 +404,7 @@ pub fn line(
             }
         }
         if let Some(previous) = run.take() {
-            line = line.child(previous.element(cell_width));
+            line = line.child(previous.element(cell_width,font,size));
         }
         run = Some(Run {
             start: col,
@@ -313,7 +415,7 @@ pub fn line(
         });
     }
     if let Some(previous) = run {
-        line = line.child(previous.element(cell_width));
+        line = line.child(previous.element(cell_width,font,size));
     }
     line
 }

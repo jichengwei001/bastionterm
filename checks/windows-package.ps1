@@ -34,27 +34,10 @@ try {
     # FileShare.None prevents either test process from reading the builder's shader source.
     if($ShaderSource){$denyRead=[IO.File]::Open($ShaderSource,'Open','Read','None')}
     if (!$OldPackage) {
-        # Exercise a cold MCP client with all streams redirected, as a real agent does.
-        $start=New-Object System.Diagnostics.ProcessStartInfo
-        $start.FileName=$exe
-        $start.Arguments='--mcp'
-        $start.UseShellExecute=$false
-        $start.CreateNoWindow=$true
-        $start.RedirectStandardInput=$true
-        $start.RedirectStandardOutput=$true
-        $start.RedirectStandardError=$true
-        $client=[Diagnostics.Process]::Start($start)
-        try {
-            $out=$client.StandardOutput.ReadToEndAsync()
-            $err=$client.StandardError.ReadToEndAsync()
-            $client.StandardInput.WriteLine('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ssh_start_web","arguments":{}}}')
-            $client.StandardInput.Close()
-            if (!$client.WaitForExit(20000) -or $client.ExitCode -ne 0) {throw 'Cold MCP client failed to exit'}
-            if (!$out.Wait(4000) -or !$err.Wait(4000)) {throw 'Service inherited a client pipe'}
-            $reply=$out.Result | ConvertFrom-Json
-            if (!$reply.result.content -or $reply.result.isError) {throw 'Cold MCP call failed'}
-            if (!(Test-Path (Join-Path $env:BASTION_GPUI_HOME 'service.json'))) {throw 'Service exited with client'}
-        } finally { $client.Dispose() }
+        $info = & $exe --ensure | Out-String | ConvertFrom-Json
+        $settings = Get-Content -Raw (Join-Path $env:BASTION_GPUI_HOME 'mcp-http.json') | ConvertFrom-Json
+        $headers = @{Authorization = "Bearer $($settings.token)"; Accept = 'application/json, text/event-stream'}
+        $mcpUrl = "$($info.url)/mcp"
     }
     $process=Start-Process -FilePath $exe -WorkingDirectory $dir -PassThru
     $until=(Get-Date).AddSeconds(25)
@@ -90,7 +73,7 @@ try {
     for($i=0;$i -lt 30 -and [WindowCheck]::IsIconic($hwnd);$i++){Start-Sleep -Milliseconds 150}
     if([WindowCheck]::IsIconic($hwnd)){throw 'Second launch left terminal minimized'}
     $q='{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ssh_list_sessions","arguments":{}}}'
-    $r=$q | & $exe --mcp | Out-String | ConvertFrom-Json
+    $r=Invoke-RestMethod -Method Post -Uri $mcpUrl -Headers $headers -ContentType application/json -Body $q
     if($r.result.content[0].text -ne '{"sessions":[]}'){throw 'Unexpected MCP response'}
     Write-Output "PASS: closing the window minimized it; a second launch restored the same terminal with MCP active"
 } finally {

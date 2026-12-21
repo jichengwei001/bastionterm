@@ -1,6 +1,6 @@
 [package]
 name = "bastion-bridge-gpui"
-version = "0.2.42"
+version = "0.2.55"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/jichengwei001/bastionterm"
@@ -26,7 +26,7 @@ url = "2"
 chrono = "0.4"
 unicode-segmentation = "1"
 icu_segmenter = { version = "2.4", default-features = false, features = ["compiled_data"] }
-russh-sftp = "4.0.0"
+image = { version = "0.25", default-features = false }
 
 [profile.dev]
 debug = 0

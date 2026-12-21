@@ -1,0 +1,50 @@
+#hosts-panel {
+  display:flex; flex-direction:column; gap:7px; height:100%; min-height:0;
+  padding:0 9px 9px; min-width:0; overflow:hidden; background:var(--panel);
+}
+#hosts-panel button { min-width:0; padding:4px; font-size:11px; }
+#hosts-panel small { font-size:10px; color:var(--muted); }
+#hosts-panel .host-status { color:var(--amber); font-size:11px; overflow-wrap:anywhere; }
+#hosts-panel .host-status:empty { display:none; }
+.hosts-head { display:flex; align-items:center; justify-content:space-between; min-height:35px; }
+.hosts-head button { border:none; color:var(--green); }
+#hosts-search { margin:0; padding:5px 8px; font-size:12px; }
+.host-tabs,.host-transfer { display:flex; gap:4px; flex-wrap:wrap; }
+.host-tabs button,.host-transfer button { flex:auto; white-space:nowrap; }
+.host-tabs button,.host-list button { border:0; }
+.host-tabs button[aria-pressed=true] { background:var(--hover); color:var(--green); }
+.host-list { min-height:0; flex:1; overflow:auto; scrollbar-width:thin; }
+.host-row { display:flex; min-height:42px; align-items:center; }
+.host-row .host-open { flex:1; text-align:left; }
+#hosts-panel .host-branch,.host-open>* {
+  display:block; width:100%; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;
+  font-size:12px; text-align:left; line-height:17px;
+}
+#hosts-panel .host-branch { font-size:12px; color:var(--secondary); margin-top:3px; }
+#hosts-panel .host-favorite { font-size:15px; color:var(--muted); }
+#hosts-panel .host-favorite[aria-pressed=true] { color:var(--amber); }
+.host-row .host-edit { color:var(--secondary); }
+.host-meta { display:grid; grid-template-columns:1fr 1fr auto; align-items:end; gap:10px; }
+.host-meta label { margin:0; min-width:0; }
+.host-meta .host-star { display:flex; align-items:center; gap:4px; padding:9px 0; white-space:nowrap; }
+.host-star input { width:auto; margin:0; accent-color:var(--green); }
+.host-probe-note:empty { display:none; }
+.host-probe-note:not(.error) { color:var(--green); }
+.host-probe-note.error { color:var(--danger); }
+@media (max-width:500px) {
+  .host-meta { grid-template-columns:1fr auto; }
+  .host-meta label:nth-child(2) { grid-column:1/-1; grid-row:2; }
+  #login-form .profile-actions { flex-wrap:wrap; gap:5px; }
+  #login-form .profile-actions button { white-space:nowrap; padding-inline:4px; font-size:12px; }
+}
+/* Keep all connection actions in view on laptop displays. */
+@media (max-height:920px) {
+  #login { padding-block:14px 18px; }
+  #login-form h2 { margin-top:3px; font-size:21px; }
+  #login-form > label { margin-block:8px; }
+  #login-form p { margin-block:5px; }
+  #login-form input:not([type=checkbox]) { padding-block:7px; margin-top:4px; }
+  #login-form .profile-picker { margin-top:4px; }
+  #login-form #login-error:empty { display:none; }
+  #login-form .profile-actions { margin-top:10px; }
+}
